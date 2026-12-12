@@ -581,26 +581,38 @@ static int nt_entropy(void *p, unsigned char *out, size_t len)
 	return 0;
 }
 
+/* what the secure-link library reads / writes through: the socket plus a few counters for the error screen */
+typedef struct { int fd; u32 sent, got; int err; } NtIo;
+
 static int nt_bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
-	int fd = *(int *)ctx;
-	int r = (int)send(fd, buf, len, 0);
+	NtIo *io = (NtIo *)ctx;
+	int r = (int)send(io->fd, buf, len, 0);
 	if (r < 0) {
+		io->err = errno;
 		if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_WRITE;
 		return -0x004E;                                   /* MBEDTLS_ERR_NET_SEND_FAILED */
 	}
+	io->sent += (u32)r;
 	return r;
 }
 
 static int nt_bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
-	int fd = *(int *)ctx;
-	int r = (int)recv(fd, buf, len, 0);
+	NtIo *io = (NtIo *)ctx;
+	struct pollfd p;
+	p.fd = io->fd; p.events = POLLIN; p.revents = 0;
+	int pr = poll(&p, 1, 0);                              /* only read when something is really there, so recv never blocks */
+	if (pr == 0) return MBEDTLS_ERR_SSL_WANT_READ;
+	if (pr < 0) { io->err = errno; return -0x004C; }
+	int r = (int)recv(io->fd, buf, len, 0);
 	if (r < 0) {
+		io->err = errno;
 		if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
 		return -0x004C;                                   /* MBEDTLS_ERR_NET_RECV_FAILED */
 	}
-	if (r == 0) return -0x0050;                           /* connection closed (MBEDTLS_ERR_NET_CONN_RESET) */
+	if (r == 0) return -0x0050;                           /* the other side closed the connection (MBEDTLS_ERR_NET_CONN_RESET) */
+	io->got += (u32)r;
 	return r;
 }
 
@@ -641,7 +653,10 @@ static void nt_thread(void *arg)
 	char host[96];
 	u64 t0;
 	bool wasOnline = false;
+	NtIo io;
 
+	memset(&io, 0, sizeof(io));
+	io.fd = -1;
 	snprintf(host, sizeof(host), "%s", g_nt.host);
 	mbedtls_ssl_init(&ssl);
 	mbedtls_ssl_config_init(&conf);
@@ -663,7 +678,7 @@ static void nt_thread(void *arg)
 	if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) NT_FAIL("COULD NOT REACH THE SERVER (%d)", errno);
 	freeaddrinfo(res);
 	res = NULL;
-	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+	io.fd = fd;                                            /* the socket stays in normal (blocking) mode: reads wait for poll() first */
 	if (!NT_LIVE()) goto done;
 
 	/* 3) secure link (TLS).  The certificate is not checked: the server has no secrets and a 3DS has no
@@ -684,13 +699,14 @@ static void nt_thread(void *arg)
 	ret = mbedtls_ssl_setup(&ssl, &conf);
 	if (ret) NT_FAIL("TLS: SETUP FAILED (-0X%04X)", (unsigned)-ret);
 	mbedtls_ssl_set_hostname(&ssl, host);                  /* SNI: Cloudflare needs the name */
-	mbedtls_ssl_set_bio(&ssl, &fd, nt_bio_send, nt_bio_recv, NULL);
+	mbedtls_ssl_set_bio(&ssl, &io, nt_bio_send, nt_bio_recv, NULL);
 	t0 = osGetTime();
 	for (;;) {
 		ret = mbedtls_ssl_handshake(&ssl);
 		if (ret == 0) break;
 		if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
-			NT_FAIL("TLS HANDSHAKE FAILED (-0X%04X)", (unsigned)-ret);
+			NT_FAIL("TLS HANDSHAKE FAILED (-0X%04X) S%u R%u E%d T%d", (unsigned)-ret,   /* S = bytes sent, R = bytes received, E = last socket error, T = ms */
+			        (unsigned)io.sent, (unsigned)io.got, io.err, (int)(osGetTime() - t0));
 		if (!NT_LIVE()) goto done;
 		if (osGetTime() - t0 > 25000) NT_FAIL("TLS HANDSHAKE TIMED OUT");
 		nt_wait(fd, ret == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN, 50);
