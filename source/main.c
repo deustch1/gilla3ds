@@ -639,7 +639,7 @@ static void nt_diag(const NtIo *io, int state)
 		else                    n += snprintf(a + n, (size_t)(72 - n), "EOF ");
 		if (n > 71) n = 71;
 	}
-	int m = snprintf(b, 72, "LAST BYTES IN:");
+	int m = snprintf(b, 72, "MBEDTLS %s  LAST IN:", MBEDTLS_VERSION_STRING);
 	for (int i = 0; i < io->lastN && m < 60; i++) { m += snprintf(b + m, (size_t)(72 - m), " %02X", (unsigned)io->last[i]); if (m > 71) m = 71; }
 }
 
@@ -720,6 +720,12 @@ static void nt_thread(void *arg)
 	if (ret) NT_FAIL("TLS: CONFIG FAILED (-0X%04X)", (unsigned)-ret);
 	mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
 	mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+	{                                                      /* keep it plain: P-256 curve + AES-GCM, the most common and best tested choice */
+		static const int suites[] = { MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, 0 };
+		static const mbedtls_ecp_group_id curves[] = { MBEDTLS_ECP_DP_SECP256R1, MBEDTLS_ECP_DP_NONE };
+		mbedtls_ssl_conf_ciphersuites(&conf, suites);
+		mbedtls_ssl_conf_curves(&conf, curves);
+	}
 #if MBEDTLS_VERSION_MAJOR > 3 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 2)
 	mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
 #endif
