@@ -70,9 +70,9 @@
 extern void hidCstickRead(circlePosition *pos) __attribute__((weak));
 #endif
 
-/* ---- Online play talks to the Cloudflare server over TLS done by the game itself, with the "mbedtls" library
- * (devkitPro package 3ds-mbedtls; the build setup installs it).  If the library is missing, everything still
- * works but ONLINE shows a message (OFFLINE is never affected). ---- */
+/* ---- Online play talks to the Cloudflare server over TLS.  The game tries several ways of making the secure link
+ * one after the other (its own TLS with the "mbedtls" library = devkitPro package 3ds-mbedtls, and the 3DS's own
+ * service).  If a library is missing, everything still works but ONLINE skips that way (OFFLINE is never affected). ---- */
 #ifndef MBEDTLS_ALLOW_PRIVATE_ACCESS
 #  define MBEDTLS_ALLOW_PRIVATE_ACCESS        /* lets the error screen read how far the handshake got */
 #endif
@@ -89,6 +89,13 @@ extern void hidCstickRead(circlePosition *pos) __attribute__((weak));
 #  include <mbedtls/ctr_drbg.h>
 #  if MBEDTLS_VERSION_MAJOR >= 3
 #    include <psa/crypto.h>
+#  endif
+#endif
+/* ... and as one more way of connecting, the 3DS's own secure-connection service (part of libctru, nothing to install) */
+#if defined(__has_include)
+#  if __has_include(<3ds/services/sslc.h>)
+#    include <3ds/services/sslc.h>
+#    define HAVE_SSLC 1
 #  endif
 #endif
 #include <ctype.h>
@@ -441,12 +448,12 @@ static struct {
 	NetMsg    inq[NT_IN_N];  int inHead, inTail;
 	NetOutMsg outq[NT_OUT_N]; int outHead, outTail;
 	u8        pose[NT_OUT_MAX]; int poseLen; bool poseFresh;   /* only the newest pose is ever sent */
-	bool      socUp, psUp;
+	bool      socUp, sslUp, psUp;
 	u32      *socBuf;
 } g_nt;
 
 static bool g_online = false;      /* playing an online game (no bots)  */
-static char g_ntDiag[2][72];       /* two extra lines for the connect-error screen (what the handshake saw) */
+static char g_ntDiag[5][72];       /* one line per way of connecting for the connect-error screen (what happened) */
 
 static void nt_set(int state, const char *fmt, ...)
 {
@@ -564,14 +571,36 @@ static int ws_peek_frame(const u8 *rx, int rxn, int cap, int *op, int *hl, int *
 
 
 
-#ifdef HAVE_MBEDTLS
+#if defined(HAVE_MBEDTLS) || defined(HAVE_SSLC)
+/* ---------------------------------------------------------------------------
+ *  Several ways of making the secure link.  They are tried one after the other until one gets all the way
+ *  to the game server: a failure just moves on to the next one, and the one that worked is tried first next time.
+ *     TLS GCM / CBC / OLD / STD   : the game's own TLS (mbedtls library) with four different sets of options
+ *     SYSTEM                      : the 3DS's own secure-connection service (does not exist in every emulator)
+ * ------------------------------------------------------------------------- */
+enum { NM_TLS_GCM, NM_TLS_CBC, NM_TLS_OLD, NM_TLS_DEFAULT, NM_SYSTEM, NM_COUNT };
+static const char *k_nmName[NM_COUNT] = { "TLS GCM", "TLS CBC", "TLS OLD", "TLS STD", "SYSTEM" };
+enum { NTR_CANCEL, NTR_ENDED, NTR_FAILED, NTR_FATAL };   /* cancelled / was online and lost it / failed to get online / failed and no other way can help */
+static int g_ntBest = -1;                                /* the way that worked last time */
+
 /* Everything below runs in the network thread.  `gen` is the number of THIS connection: when the
  * game cancels (or starts again) the number changes, and a thread of an older number quits on its own
- * (it never waits for the server for more than a fraction of a second, so that is quick). */
+ * (it never waits for the server for more than a fraction of a second, so that is quick; the SYSTEM way
+ * may wait longer, then it is simply ignored from then on). */
 #define NT_LIVE()      (g_nt.gen == gen && !g_nt.stop)
 #define NT_SET(...)    do { if (g_nt.gen == gen) nt_set(__VA_ARGS__); } while (0)
-#define NT_FAIL(...)   do { NT_SET(NETS_ERROR, __VA_ARGS__); goto done; } while (0)
+#define NT_STEP(msg)   NT_SET(NETS_CONNECTING, "(%d/%d %s) %s", step + 1, total, k_nmName[method], msg)
+#define NT_FAIL(...)   do { snprintf(why, whyN, __VA_ARGS__); rc = wasOnline ? NTR_ENDED : NTR_FAILED; goto done; } while (0)
+#define NT_FATAL(...)  do { snprintf(why, whyN, __VA_ARGS__); rc = NTR_FATAL; goto done; } while (0)
 
+static void nt_wait(int fd, short events, int ms)
+{
+	struct pollfd p;
+	p.fd = fd; p.events = events; p.revents = 0;
+	poll(&p, 1, ms);
+}
+
+#ifdef HAVE_MBEDTLS
 /* The 3DS has a hardware random generator behind its "ps" service.  It is looked up by its link name and marked
  * weak, so the build can not fail on it: without it we fall back to a time based mix (fine here: the link is not
  * certificate-checked and the game has no secrets). */
@@ -585,10 +614,8 @@ static int nt_entropy(void *p, unsigned char *out, size_t len)
 	return 0;
 }
 
-/* what the secure-link library reads / writes through: the socket plus a few counters for the error screen */
-typedef struct { int fd; u32 sent, got; int err; int nev; int ev[16]; u8 last[8]; int lastN; } NtIo;   /* ev: +n = sent n bytes, -n = got n bytes, 0 = the other side closed */
-
-static void nt_ev(NtIo *io, int v) { if (io->nev < 16) io->ev[io->nev++] = v; }
+/* what the TLS library reads / writes through: the socket plus a few counters for the error screen */
+typedef struct { int fd; u32 sent, got; int err; } NtIo;
 
 static int nt_bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
@@ -600,7 +627,6 @@ static int nt_bio_send(void *ctx, const unsigned char *buf, size_t len)
 		return -0x004E;                                   /* MBEDTLS_ERR_NET_SEND_FAILED */
 	}
 	io->sent += (u32)r;
-	nt_ev(io, r);
 	return r;
 }
 
@@ -618,39 +644,12 @@ static int nt_bio_recv(void *ctx, unsigned char *buf, size_t len)
 		if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
 		return -0x004C;                                   /* MBEDTLS_ERR_NET_RECV_FAILED */
 	}
-	if (r == 0) { nt_ev(io, 0); return -0x0050; }         /* the other side closed the connection (MBEDTLS_ERR_NET_CONN_RESET) */
+	if (r == 0) return -0x0050;                           /* the other side closed the connection (MBEDTLS_ERR_NET_CONN_RESET) */
 	io->got += (u32)r;
-	nt_ev(io, -r);
-	for (int i = r > 8 ? r - 8 : 0; i < r; i++) {         /* remember the last 8 bytes that came in */
-		if (io->lastN < 8) io->last[io->lastN++] = buf[i];
-		else { memmove(io->last, io->last + 1, 7); io->last[7] = buf[i]; }
-	}
 	return r;
 }
 
-/* fill the two extra lines of the error screen: how far the handshake got, what went over the wire, the last bytes that came in */
-static void nt_diag(const NtIo *io, int state)
-{
-	char *a = g_ntDiag[0], *b = g_ntDiag[1];
-	int n = snprintf(a, 72, "STATE %d  ", state);
-	for (int i = 0; i < io->nev && n < 60; i++) {
-		if (io->ev[i] > 0)      n += snprintf(a + n, (size_t)(72 - n), "S%d ", io->ev[i]);
-		else if (io->ev[i] < 0) n += snprintf(a + n, (size_t)(72 - n), "R%d ", -io->ev[i]);
-		else                    n += snprintf(a + n, (size_t)(72 - n), "EOF ");
-		if (n > 71) n = 71;
-	}
-	int m = snprintf(b, 72, "MBEDTLS %s  LAST IN:", MBEDTLS_VERSION_STRING);
-	for (int i = 0; i < io->lastN && m < 60; i++) { m += snprintf(b + m, (size_t)(72 - m), " %02X", (unsigned)io->last[i]); if (m > 71) m = 71; }
-}
-
-static void nt_wait(int fd, short events, int ms)
-{
-	struct pollfd p;
-	p.fd = fd; p.events = events; p.revents = 0;
-	poll(&p, 1, ms);
-}
-
-/* write everything (the library may need several tries on a non-blocking socket) */
+/* write everything (the library may need several tries) */
 static int nt_write_all(mbedtls_ssl_context *ssl, int fd, const u8 *buf, int len, int gen)
 {
 	int off = 0;
@@ -665,97 +664,241 @@ static int nt_write_all(mbedtls_ssl_context *ssl, int fd, const u8 *buf, int len
 	}
 	return 0;
 }
+#endif /* HAVE_MBEDTLS */
 
-static void nt_thread(void *arg)
+#ifdef HAVE_SSLC
+static int g_ntDbgW = -999;                    /* what the first sslcWrite really returned (for the error screen) */
+static int g_ntDbgR = -999;                    /* what the first sslcRead really returned                         */
+
+/* send everything through the 3DS's own secure link.  0 = ok */
+static int nt_ssl_write_all(sslcContext *c, const u8 *buf, int len)
 {
-	const int gen = (int)(intptr_t)arg;
+	for (int guard = 0; len > 0 && guard < 64; guard++) {
+		int w = (int)sslcWrite(c, buf, (size_t)len);
+		if (guard == 0) g_ntDbgW = w;
+		if (w < 0) return w;
+		if (w == 0 || w >= len) return 0;          /* (0 = all sent, for versions that do not report a count) */
+		buf += w;
+		len -= w;
+	}
+	return len > 0 ? -2 : 0;
+}
+
+/* Read from the 3DS's own secure link into a clean, page-aligned buffer in linear memory that the CPU has not
+ * touched (the service writes into it behind the CPU's back), then copy the bytes out.
+ * nz != NULL (first read only): the buffer is filled with a marker first, so the error screen can tell
+ * "nothing was written" apart from "zeros were written". */
+#define NT_LB 2048
+static int nt_ssl_read(sslcContext *c, u8 *lb, u8 *dst, int cap, int *nz)
+{
+	if (cap > NT_LB) cap = NT_LB;
+	if (nz) {
+		memset(lb, 0xA5, NT_LB);
+		GSPGPU_FlushDataCache(lb, NT_LB);
+	}
+	GSPGPU_InvalidateDataCache(lb, NT_LB);
+	int n = (int)sslcRead(c, lb, (size_t)cap, false);
+	if (nz) g_ntDbgR = n;
+	GSPGPU_InvalidateDataCache(lb, NT_LB);
+	if (n > cap) n = cap;
+	if (n > 0) {
+		memcpy(dst, lb, (size_t)n);
+		if (nz) { int k = 0; for (int i = 0; i < n; i++) if (lb[i] != 0xA5) k++; *nz = k; }
+	}
+	return n;
+}
+#endif /* HAVE_SSLC */
+
+/* one connection attempt = everything the network thread needs for one way of connecting */
+typedef struct {
+	int  method, fd, gen;
+#ifdef HAVE_MBEDTLS
+	mbedtls_ssl_context      ssl;
+	mbedtls_ssl_config       conf;
+	mbedtls_ctr_drbg_context drbg;
+	NtIo                     io;
+#endif
+#ifdef HAVE_SSLC
+	sslcContext sc;
+	bool        haveSc;
+	u8         *lbuf;
+	int         hsInt;
+	u32         hsOut;
+#endif
+} NtConn;
+
+/* send bytes through the secure link: 0 = ok, < 0 = error */
+static int nt_c_write(NtConn *c, const u8 *buf, int len)
+{
+#ifdef HAVE_SSLC
+	if (c->method == NM_SYSTEM) return nt_ssl_write_all(&c->sc, buf, len);
+#endif
+#ifdef HAVE_MBEDTLS
+	if (c->method != NM_SYSTEM) return nt_write_all(&c->ssl, c->fd, buf, len, c->gen);
+#endif
+	(void)buf; (void)len;
+	return -1;
+}
+
+/* read from the secure link: > 0 = bytes, 0 = nothing there yet, < 0 = error.  (The SYSTEM way waits for data.) */
+static int nt_c_read(NtConn *c, u8 *dst, int cap, int *nz)
+{
+#ifdef HAVE_SSLC
+	if (c->method == NM_SYSTEM) {
+		int n = nt_ssl_read(&c->sc, c->lbuf, dst, cap, nz);
+		return n > 0 ? n : (n < 0 ? n : -1);
+	}
+#endif
+#ifdef HAVE_MBEDTLS
+	if (c->method != NM_SYSTEM) {
+		int r = mbedtls_ssl_read(&c->ssl, dst, (size_t)cap);
+		(void)nz;
+		if (r > 0) return r;
+		if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) return 0;
+		return r ? r : -1;
+	}
+#endif
+	(void)dst; (void)cap; (void)nz;
+	return -1;
+}
+
+static void nt_errtxt(char *out, size_t n, int method, int ret)
+{
+	if (method == NM_SYSTEM) snprintf(out, n, "0X%08X", (unsigned)ret);
+	else                     snprintf(out, n, "-0X%04X", (unsigned)(ret < 0 ? -ret : ret));
+}
+
+/* One try at joining the game with one way of connecting.  Returns NTR_*; `why` says what went wrong. */
+static int nt_attempt(int gen, int method, int step, int total, char *why, size_t whyN)
+{
+	int rc = NTR_CANCEL;
 	int fd = -1, ret = 0, rxn = 0;
 	struct addrinfo hints, *res = NULL;
-	mbedtls_ssl_context ssl;
-	mbedtls_ssl_config conf;
-	mbedtls_ctr_drbg_context drbg;
 	u8 rx[2048];
 	u8 txb[200];
 	char req[320];
 	char host[96];
-	u64 t0;
+	char et[24];
 	bool wasOnline = false;
-	NtIo io;
+	const bool blocking = (method == NM_SYSTEM);
+	u64 t0;
+	NtConn c;
 
-	memset(&io, 0, sizeof(io));
-	io.fd = -1;
+	memset(&c, 0, sizeof(c));
+	c.method = method;
+	c.fd = -1;
+	c.gen = gen;
+#ifdef HAVE_MBEDTLS
+	c.io.fd = -1;
+	mbedtls_ssl_init(&c.ssl);
+	mbedtls_ssl_config_init(&c.conf);
+	mbedtls_ctr_drbg_init(&c.drbg);
+#endif
+	why[0] = 0;
 	snprintf(host, sizeof(host), "%s", g_nt.host);
-	mbedtls_ssl_init(&ssl);
-	mbedtls_ssl_config_init(&conf);
-	mbedtls_ctr_drbg_init(&drbg);
 
 	/* 1) find the server */
-	NT_SET(NETS_CONNECTING, "FINDING SERVER...");
+	NT_STEP("FINDING SERVER...");
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_STREAM;
 	ret = getaddrinfo(host, "443", &hints, &res);
-	if (ret != 0 || !res) NT_FAIL("SERVER NAME NOT FOUND (%d) - CHECK WI-FI AND THE NAME", ret);
+	if (ret != 0 || !res) NT_FATAL("SERVER NAME NOT FOUND (%d) - CHECK WI-FI AND THE NAME", ret);
 	if (!NT_LIVE()) goto done;
 
 	/* 2) connect */
-	NT_SET(NETS_CONNECTING, "CONNECTING...");
+	NT_STEP("CONNECTING...");
 	fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-	if (fd < 0) NT_FAIL("COULD NOT OPEN A SOCKET (%d)", errno);
-	if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) NT_FAIL("COULD NOT REACH THE SERVER (%d)", errno);
+	if (fd < 0) NT_FATAL("COULD NOT OPEN A SOCKET (%d)", errno);
+	if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) NT_FATAL("COULD NOT REACH THE SERVER (%d)", errno);
 	freeaddrinfo(res);
 	res = NULL;
-	io.fd = fd;                                            /* the socket stays in normal (blocking) mode: reads wait for poll() first */
+	c.fd = fd;
+#ifdef HAVE_MBEDTLS
+	c.io.fd = fd;                                          /* the socket stays in normal (blocking) mode: reads wait for poll() first */
+#endif
 	if (!NT_LIVE()) goto done;
 
-	/* 3) secure link (TLS).  The certificate is not checked: the server has no secrets and a 3DS has no
+	/* 3) secure link.  The certificate is not checked: the server has no secrets and a 3DS has no
 	 *    up-to-date list of trusted companies. */
-	NT_SET(NETS_CONNECTING, "SECURE HANDSHAKE...");
+	NT_STEP("SECURE HANDSHAKE...");
+	if (method == NM_SYSTEM) {
+#ifdef HAVE_SSLC
+		c.lbuf = (u8 *)linearAlloc(NT_LB);
+		if (!c.lbuf) NT_FATAL("OUT OF MEMORY");
+		ret = (int)sslcCreateContext(&c.sc, fd, SSLCOPT_DisableVerify, host);
+		if (R_FAILED(ret)) NT_FAIL("SECURE LINK SETUP FAILED (%08X)", (unsigned)ret);
+		c.haveSc = true;
+		ret = (int)sslcStartConnection(&c.sc, (void *)&c.hsInt, (void *)&c.hsOut);
+		if (R_FAILED(ret)) NT_FAIL("SECURE HANDSHAKE FAILED (%08X)", (unsigned)ret);
+#endif
+	} else {
+#ifdef HAVE_MBEDTLS
 #if MBEDTLS_VERSION_MAJOR >= 3 && defined(MBEDTLS_PSA_CRYPTO_C)
-	psa_crypto_init();
+		psa_crypto_init();
 #endif
-	ret = mbedtls_ctr_drbg_seed(&drbg, nt_entropy, NULL, (const unsigned char *)"gt3ds", 5);
-	if (ret) NT_FAIL("TLS: RANDOM SETUP FAILED (-0X%04X)", (unsigned)-ret);
-	ret = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
-	if (ret) NT_FAIL("TLS: CONFIG FAILED (-0X%04X)", (unsigned)-ret);
-	mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
-	mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
-	{                                                      /* keep it plain: P-256 curve + AES-GCM, the most common and best tested choice */
-		static const int suites[] = { MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, 0 };
-		static const mbedtls_ecp_group_id curves[] = { MBEDTLS_ECP_DP_SECP256R1, MBEDTLS_ECP_DP_NONE };
-		mbedtls_ssl_conf_ciphersuites(&conf, suites);
-		mbedtls_ssl_conf_curves(&conf, curves);
-	}
-#if MBEDTLS_VERSION_MAJOR > 3 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 2)
-	mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
+		ret = mbedtls_ctr_drbg_seed(&c.drbg, nt_entropy, NULL, (const unsigned char *)"gt3ds", 5);
+		if (ret) NT_FAIL("TLS: RANDOM SETUP FAILED (-0X%04X)", (unsigned)-ret);
+		ret = mbedtls_ssl_config_defaults(&c.conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+		if (ret) NT_FAIL("TLS: CONFIG FAILED (-0X%04X)", (unsigned)-ret);
+		mbedtls_ssl_conf_authmode(&c.conf, MBEDTLS_SSL_VERIFY_NONE);
+		mbedtls_ssl_conf_rng(&c.conf, mbedtls_ctr_drbg_random, &c.drbg);
+		{
+			static const int suitesGcm[] = { MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, 0 };
+			static const int suitesCbc[] = { MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, 0 };
+			static const mbedtls_ecp_group_id curves[] = { MBEDTLS_ECP_DP_SECP256R1, MBEDTLS_ECP_DP_NONE };
+			if (method == NM_TLS_GCM) {                        /* plain: P-256 curve + AES-GCM */
+				mbedtls_ssl_conf_ciphersuites(&c.conf, suitesGcm);
+				mbedtls_ssl_conf_curves(&c.conf, curves);
+			} else if (method == NM_TLS_CBC || method == NM_TLS_OLD) {   /* older style: P-256 curve + AES-CBC */
+				mbedtls_ssl_conf_ciphersuites(&c.conf, suitesCbc);
+				mbedtls_ssl_conf_curves(&c.conf, curves);
+			}                                                  /* NM_TLS_DEFAULT: the library's own choice */
+			if (method == NM_TLS_OLD) {                        /* ... and without the newer TLS extras, like an old browser */
+#if defined(MBEDTLS_SSL_EXTENDED_MASTER_SECRET)
+				mbedtls_ssl_conf_extended_master_secret(&c.conf, MBEDTLS_SSL_EXTENDED_MS_DISABLED);
 #endif
-	ret = mbedtls_ssl_setup(&ssl, &conf);
-	if (ret) NT_FAIL("TLS: SETUP FAILED (-0X%04X)", (unsigned)-ret);
-	mbedtls_ssl_set_hostname(&ssl, host);                  /* SNI: Cloudflare needs the name */
-	mbedtls_ssl_set_bio(&ssl, &io, nt_bio_send, nt_bio_recv, NULL);
-	t0 = osGetTime();
-	for (;;) {
-		ret = mbedtls_ssl_handshake(&ssl);
-		if (ret == 0) break;
-		if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-			nt_diag(&io, (int)ssl.state);
-			NT_FAIL("TLS HANDSHAKE FAILED (-0X%04X) S%u R%u E%d T%d", (unsigned)-ret,   /* S = bytes sent, R = bytes received, E = last socket error, T = ms */
-			        (unsigned)io.sent, (unsigned)io.got, io.err, (int)(osGetTime() - t0));
+#if defined(MBEDTLS_SSL_ENCRYPT_THEN_MAC)
+				mbedtls_ssl_conf_encrypt_then_mac(&c.conf, MBEDTLS_SSL_ETM_DISABLED);
+#endif
+			}
 		}
-		if (!NT_LIVE()) goto done;
-		if (osGetTime() - t0 > 25000) NT_FAIL("TLS HANDSHAKE TIMED OUT");
-		nt_wait(fd, ret == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN, 50);
+#if MBEDTLS_VERSION_MAJOR > 3 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 2)
+		mbedtls_ssl_conf_max_tls_version(&c.conf, MBEDTLS_SSL_VERSION_TLS1_2);
+#endif
+		ret = mbedtls_ssl_setup(&c.ssl, &c.conf);
+		if (ret) NT_FAIL("TLS: SETUP FAILED (-0X%04X)", (unsigned)-ret);
+		mbedtls_ssl_set_hostname(&c.ssl, host);            /* SNI: Cloudflare needs the name */
+		mbedtls_ssl_set_bio(&c.ssl, &c.io, nt_bio_send, nt_bio_recv, NULL);
+		t0 = osGetTime();
+		for (;;) {
+			ret = mbedtls_ssl_handshake(&c.ssl);
+			if (ret == 0) break;
+			if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
+				NT_FAIL("TLS HANDSHAKE FAILED (-0X%04X) ST%d S%u R%u", (unsigned)-ret,   /* ST = how far it got, S / R = bytes sent / received */
+				        (int)c.ssl.state, (unsigned)c.io.sent, (unsigned)c.io.got);
+			if (!NT_LIVE()) goto done;
+			if (osGetTime() - t0 > 12000) NT_FAIL("TLS HANDSHAKE TIMED OUT");
+			nt_wait(fd, ret == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN, 50);
+		}
+#endif
 	}
+	if (!NT_LIVE()) goto done;
 
 	/* 4) WebSocket upgrade */
-	NT_SET(NETS_CONNECTING, "JOINING GAME...");
+	NT_STEP("JOINING GAME...");
 	ret = snprintf(req, sizeof(req),
 	               "GET /ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
 	               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nUser-Agent: gt3ds\r\n\r\n",
 	               host);
-	if (nt_write_all(&ssl, fd, (const u8 *)req, ret, gen) < 0) NT_FAIL("COULD NOT SEND TO THE SERVER");
+	ret = nt_c_write(&c, (const u8 *)req, ret);
+	if (ret < 0) { nt_errtxt(et, sizeof(et), method, ret); NT_FAIL("COULD NOT SEND TO THE SERVER (%s)", et); }
 	{
-		int hend = -1;
+		int hend = -1, nz = 0;
+		bool firstRead = true;
+#ifdef HAVE_SSLC
+		const int wr0 = g_ntDbgW;
+#endif
 		memset(rx, 0, sizeof(rx));
 		t0 = osGetTime();
 		while (hend < 0) {
@@ -770,31 +913,41 @@ static void nt_thread(void *arg)
 				tx[16] = 0;
 				NT_FAIL("BAD REPLY %dB %s%s", rxn, hx, tx);
 			}
-			ret = mbedtls_ssl_read(&ssl, rx + rxn, sizeof(rx) - 1 - (size_t)rxn);
+			ret = nt_c_read(&c, rx + rxn, (int)sizeof(rx) - 1 - rxn, firstRead ? &nz : NULL);
 			if (ret > 0) {
 				rxn += ret;
 				rx[rxn] = 0;
+#ifdef HAVE_SSLC
+				if (firstRead && method == NM_SYSTEM && rxn >= 5 && memcmp(rx, "HTTP/", 5) != 0)
+					/* R = what the read returned, N = how many bytes the 3DS really wrote into the buffer,
+					 * W = what the write returned, H = what the handshake reported inside, B = first 4 bytes */
+					NT_FAIL("BAD START R%d N%d W%d H%d B%02X%02X%02X%02X", g_ntDbgR, nz, wr0, c.hsInt,
+					        (unsigned)rx[0], (unsigned)rx[1], (unsigned)rx[2], (unsigned)rx[3]);
+#endif
+				firstRead = false;
 				/* look for the end of the headers byte by byte (strstr would stop at a stray zero byte) */
 				for (int i = 0; i + 3 < rxn; i++)
 					if (rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n') { hend = i + 4; break; }
-			} else if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+			} else if (ret == 0) {
 				nt_wait(fd, POLLIN, 50);
 			} else {
-				NT_FAIL("CONNECTION DROPPED (-0X%04X)", (unsigned)(ret < 0 ? -ret : ret));
+				nt_errtxt(et, sizeof(et), method, ret);
+				NT_FAIL("NO ANSWER FROM SERVER (%s)", et);
 			}
 		}
 		if (strncmp((char *)rx, "HTTP/1.1 101", 12) != 0)
-			NT_FAIL("SERVER SAID %d - CHECK THE SERVER NAME", atoi((char *)rx + 9));
+			NT_FATAL("SERVER SAID %d - CHECK THE SERVER NAME", atoi((char *)rx + 9));
 		memmove(rx, rx + hend, (size_t)(rxn - hend));
 		rxn -= hend;
 	}
 
 	/* 5) connected.  The server sends a snapshot ~15 times a second.  Every round of this loop we send the
-	 *    newest pose (plus any rip / throw), then take everything the library has and cut it into messages
-	 *    for the game.  (One thread does all the TLS calls, so reading and writing never get in each other's way.) */
+	 *    newest pose (plus any rip / throw), then take what has arrived and cut it into messages for the game.
+	 *    (One thread does all the secure-link calls, so reading and writing never get in each other's way.) */
 	NT_SET(NETS_ONLINE, "CONNECTED");
 	wasOnline = true;
 	g_nt.lastRx = (u32)osGetTime();
+	if (g_nt.gen == gen) g_ntBest = method;
 	for (;;) {
 		if (!NT_LIVE()) break;
 
@@ -816,16 +969,16 @@ static void nt_thread(void *arg)
 			LightLock_Unlock(&g_nt.lock);
 			if (n <= 0) break;
 			int fl = ws_make_frame(txb, msg, n, 2);
-			if (nt_write_all(&ssl, fd, txb, fl, gen) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
+			if (nt_c_write(&c, txb, fl) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
 		}
 
-		/* receive: take everything the library has, then cut it into WebSocket frames */
+		/* receive: take what has arrived, then cut it into WebSocket frames */
 		for (;;) {
 			if (rxn >= (int)sizeof(rx)) NT_FAIL("SERVER SENT TOO MUCH");
-			ret = mbedtls_ssl_read(&ssl, rx + rxn, sizeof(rx) - (size_t)rxn);
+			ret = nt_c_read(&c, rx + rxn, (int)sizeof(rx) - rxn, NULL);
 			if (ret > 0) { rxn += ret; g_nt.lastRx = (u32)osGetTime(); }
-			else if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) break;
-			else NT_FAIL("CONNECTION LOST (-0X%04X)", (unsigned)(ret < 0 ? -ret : ret));
+			else if (ret == 0) break;
+			else { nt_errtxt(et, sizeof(et), method, ret); NT_FAIL("CONNECTION LOST (%s)", et); }
 
 			for (;;) {
 				int op = 0, hl = 0, pl = 0;
@@ -839,37 +992,89 @@ static void nt_thread(void *arg)
 				} else if (op == 9) {                           /* ping -> pong */
 					int n = pl > 120 ? 120 : pl;
 					int fl = ws_make_frame(txb, rx + hl, n, 10);
-					if (nt_write_all(&ssl, fd, txb, fl, gen) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
+					if (nt_c_write(&c, txb, fl) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
 				}
 				memmove(rx, rx + hl + pl, (size_t)(rxn - hl - pl));
 				rxn -= hl + pl;
 			}
+			if (blocking) break;                                /* SYSTEM way: one read per round (it waits for data) */
 		}
-		nt_wait(fd, POLLIN, 5);
+		if (!blocking) nt_wait(fd, POLLIN, 5);
 	}
 
 done:
-	if (wasOnline && fd >= 0 && !NT_LIVE()) {          /* polite goodbye when the player leaves (best effort) */
+	if (!NT_LIVE()) rc = NTR_CANCEL;                           /* the game cancelled: not a failure */
+	if (wasOnline && fd >= 0 && !NT_LIVE()) {                  /* polite goodbye when the player leaves (best effort) */
 		static const u8 bye[2] = { 0x03, 0xE8 };
 		int fl = ws_make_frame(txb, bye, 2, 8);
-		mbedtls_ssl_write(&ssl, txb, (size_t)fl);
+		nt_c_write(&c, txb, fl);
 	}
-	mbedtls_ssl_free(&ssl);
-	mbedtls_ssl_config_free(&conf);
-	mbedtls_ctr_drbg_free(&drbg);
+#ifdef HAVE_SSLC
+	if (c.haveSc) sslcDestroyContext(&c.sc);
+	if (c.lbuf) linearFree(c.lbuf);
+#endif
+#ifdef HAVE_MBEDTLS
+	mbedtls_ssl_free(&c.ssl);
+	mbedtls_ssl_config_free(&c.conf);
+	mbedtls_ctr_drbg_free(&c.drbg);
+#endif
 	if (res) freeaddrinfo(res);
 	if (fd >= 0) close(fd);
+	return rc;
+}
+
+static bool nt_method_ok(int m)
+{
+	if (m == NM_SYSTEM) {
+#ifdef HAVE_SSLC
+		return g_nt.sslUp;
+#else
+		return false;
+#endif
+	}
+#ifdef HAVE_MBEDTLS
+	return true;
+#else
+	return false;
+#endif
+}
+
+/* the network thread: try the ways of connecting one after the other */
+static void nt_thread(void *arg)
+{
+	const int gen = (int)(intptr_t)arg;
+	static const int pref[NM_COUNT] = { NM_TLS_GCM, NM_TLS_CBC, NM_TLS_OLD, NM_TLS_DEFAULT, NM_SYSTEM };
+	int order[NM_COUNT], n = 0;
+	char why[80];
+
+	if (g_ntBest >= 0 && nt_method_ok(g_ntBest)) order[n++] = g_ntBest;
+	for (int i = 0; i < NM_COUNT; i++)
+		if (nt_method_ok(pref[i]) && pref[i] != g_ntBest) order[n++] = pref[i];
+	if (n == 0) { if (g_nt.gen == gen) nt_set(NETS_ERROR, "NO WAY OF CONNECTING IS AVAILABLE IN THIS BUILD"); }
+	for (int i = 0; i < n; i++) {
+		if (g_nt.gen == gen) g_nt.startMs = (u32)osGetTime();      /* every way gets its own time limit */
+		int rc = nt_attempt(gen, order[i], i, n, why, sizeof(why));
+		if (rc == NTR_CANCEL) break;
+		if (g_nt.gen == gen && i < 5) snprintf(g_ntDiag[i], sizeof(g_ntDiag[i]), "%d %s: %s", i + 1, k_nmName[order[i]], why);
+		if (rc == NTR_ENDED || rc == NTR_FATAL || i == n - 1) {
+			if (g_nt.gen == gen) {
+				if (rc == NTR_ENDED || rc == NTR_FATAL || n == 1) nt_set(NETS_ERROR, "%s", why);
+				else nt_set(NETS_ERROR, "NONE OF THE %d WAYS TO CONNECT WORKED", n);
+			}
+			break;
+		}
+	}
 	if (g_nt.gen == gen) {
 		if (g_nt.stop) g_nt.state = NETS_OFF;
 		else if (g_nt.state != NETS_ERROR) nt_set(NETS_ERROR, "DISCONNECTED");
 	}
 	g_nt.threads--;
 }
-#endif /* HAVE_MBEDTLS */
+#endif /* HAVE_MBEDTLS || HAVE_SSLC */
 
 static bool nt_start(const char *host, char *why, size_t whyN)
 {
-#ifndef HAVE_MBEDTLS
+#if !defined(HAVE_MBEDTLS) && !defined(HAVE_SSLC)
 	(void)host;
 	snprintf(why, whyN, "THIS BUILD HAS NO ONLINE SUPPORT (SEE SETUP)");
 	return false;
@@ -886,13 +1091,16 @@ static bool nt_start(const char *host, char *why, size_t whyN)
 		g_nt.socUp = true;
 	}
 	if (!g_nt.psUp && R_SUCCEEDED(psInit())) g_nt.psUp = true;       /* the 3DS's random number generator */
+#ifdef HAVE_SSLC
+	if (!g_nt.sslUp && R_SUCCEEDED(sslcInit(0))) g_nt.sslUp = true;  /* the 3DS's own secure-connection service (an emulator may not have it) */
+#endif
 	LightLock_Lock(&g_nt.lock);
 	g_nt.gen++;                                   /* an older thread (if any) is ignored from now on and quits by itself */
 	g_nt.inHead = g_nt.inTail = g_nt.outHead = g_nt.outTail = 0;
 	g_nt.poseFresh = false;
 	snprintf(g_nt.host, sizeof(g_nt.host), "%s", host);
 	snprintf(g_nt.status, sizeof(g_nt.status), "STARTING...");
-	g_ntDiag[0][0] = g_ntDiag[1][0] = 0;
+	for (int i = 0; i < 5; i++) g_ntDiag[i][0] = 0;
 	g_nt.state = NETS_CONNECTING;
 	g_nt.stop = 0;
 	g_nt.lastRx = (u32)osGetTime();
@@ -942,6 +1150,9 @@ static void nt_shutdown(void)                  /* at exit */
 	if (g_nt.threads <= 0) {
 		if (g_nt.socUp) { socExit(); free(g_nt.socBuf); g_nt.socUp = false; }
 		if (g_nt.psUp) { psExit(); g_nt.psUp = false; }
+#ifdef HAVE_SSLC
+		if (g_nt.sslUp) { sslcExit(); g_nt.sslUp = false; }
+#endif
 	}
 }
 
@@ -4275,9 +4486,9 @@ static void menu_hud_build(void)
 		const char *msg = g_net.full ? "THE SERVER IS FULL (6 PLAYERS MAX)" : st;
 		vb_text_c(b, 200, 158, text_w(msg, 2) <= 380 ? 2 : 1, msg, C_CREAM, true);
 		if (err && g_ntDiag[0][0]) {
-			vb_text_c(b, 200, 176, 1, g_ntDiag[0], C_YELLOW, true);
-			vb_text_c(b, 200, 188, 1, g_ntDiag[1], C_YELLOW, true);
-			vb_text_c(b, 200, 210, 1, g_serverHost, C_GREY, true);
+			for (int i = 0; i < 5; i++)
+				if (g_ntDiag[i][0]) vb_text_c(b, 200, 176.0f + 10.0f * (float)i, 1, g_ntDiag[i], C_YELLOW, true);
+			vb_text_c(b, 200, 229, 1, g_serverHost, C_GREY, true);
 		} else {
 			vb_text_c(b, 200, 190, 1, g_serverHost, C_GREY, true);
 		}
