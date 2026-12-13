@@ -73,6 +73,9 @@ extern void hidCstickRead(circlePosition *pos) __attribute__((weak));
 /* ---- Online play talks to the Cloudflare server over TLS done by the game itself, with the "mbedtls" library
  * (devkitPro package 3ds-mbedtls; the build setup installs it).  If the library is missing, everything still
  * works but ONLINE shows a message (OFFLINE is never affected). ---- */
+#ifndef MBEDTLS_ALLOW_PRIVATE_ACCESS
+#  define MBEDTLS_ALLOW_PRIVATE_ACCESS        /* lets the error screen read how far the handshake got */
+#endif
 #if defined(__has_include)
 #  if __has_include(<mbedtls/ssl.h>) && __has_include(<mbedtls/ctr_drbg.h>)
 #    include <mbedtls/version.h>
@@ -443,6 +446,7 @@ static struct {
 } g_nt;
 
 static bool g_online = false;      /* playing an online game (no bots)  */
+static char g_ntDiag[2][72];       /* two extra lines for the connect-error screen (what the handshake saw) */
 
 static void nt_set(int state, const char *fmt, ...)
 {
@@ -582,7 +586,9 @@ static int nt_entropy(void *p, unsigned char *out, size_t len)
 }
 
 /* what the secure-link library reads / writes through: the socket plus a few counters for the error screen */
-typedef struct { int fd; u32 sent, got; int err; } NtIo;
+typedef struct { int fd; u32 sent, got; int err; int nev; int ev[16]; u8 last[8]; int lastN; } NtIo;   /* ev: +n = sent n bytes, -n = got n bytes, 0 = the other side closed */
+
+static void nt_ev(NtIo *io, int v) { if (io->nev < 16) io->ev[io->nev++] = v; }
 
 static int nt_bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
@@ -594,6 +600,7 @@ static int nt_bio_send(void *ctx, const unsigned char *buf, size_t len)
 		return -0x004E;                                   /* MBEDTLS_ERR_NET_SEND_FAILED */
 	}
 	io->sent += (u32)r;
+	nt_ev(io, r);
 	return r;
 }
 
@@ -611,9 +618,29 @@ static int nt_bio_recv(void *ctx, unsigned char *buf, size_t len)
 		if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
 		return -0x004C;                                   /* MBEDTLS_ERR_NET_RECV_FAILED */
 	}
-	if (r == 0) return -0x0050;                           /* the other side closed the connection (MBEDTLS_ERR_NET_CONN_RESET) */
+	if (r == 0) { nt_ev(io, 0); return -0x0050; }         /* the other side closed the connection (MBEDTLS_ERR_NET_CONN_RESET) */
 	io->got += (u32)r;
+	nt_ev(io, -r);
+	for (int i = r > 8 ? r - 8 : 0; i < r; i++) {         /* remember the last 8 bytes that came in */
+		if (io->lastN < 8) io->last[io->lastN++] = buf[i];
+		else { memmove(io->last, io->last + 1, 7); io->last[7] = buf[i]; }
+	}
 	return r;
+}
+
+/* fill the two extra lines of the error screen: how far the handshake got, what went over the wire, the last bytes that came in */
+static void nt_diag(const NtIo *io, int state)
+{
+	char *a = g_ntDiag[0], *b = g_ntDiag[1];
+	int n = snprintf(a, 72, "STATE %d  ", state);
+	for (int i = 0; i < io->nev && n < 60; i++) {
+		if (io->ev[i] > 0)      n += snprintf(a + n, (size_t)(72 - n), "S%d ", io->ev[i]);
+		else if (io->ev[i] < 0) n += snprintf(a + n, (size_t)(72 - n), "R%d ", -io->ev[i]);
+		else                    n += snprintf(a + n, (size_t)(72 - n), "EOF ");
+		if (n > 71) n = 71;
+	}
+	int m = snprintf(b, 72, "LAST BYTES IN:");
+	for (int i = 0; i < io->lastN && m < 60; i++) { m += snprintf(b + m, (size_t)(72 - m), " %02X", (unsigned)io->last[i]); if (m > 71) m = 71; }
 }
 
 static void nt_wait(int fd, short events, int ms)
@@ -704,9 +731,11 @@ static void nt_thread(void *arg)
 	for (;;) {
 		ret = mbedtls_ssl_handshake(&ssl);
 		if (ret == 0) break;
-		if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE)
+		if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+			nt_diag(&io, (int)ssl.state);
 			NT_FAIL("TLS HANDSHAKE FAILED (-0X%04X) S%u R%u E%d T%d", (unsigned)-ret,   /* S = bytes sent, R = bytes received, E = last socket error, T = ms */
 			        (unsigned)io.sent, (unsigned)io.got, io.err, (int)(osGetTime() - t0));
+		}
 		if (!NT_LIVE()) goto done;
 		if (osGetTime() - t0 > 25000) NT_FAIL("TLS HANDSHAKE TIMED OUT");
 		nt_wait(fd, ret == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN, 50);
@@ -857,6 +886,7 @@ static bool nt_start(const char *host, char *why, size_t whyN)
 	g_nt.poseFresh = false;
 	snprintf(g_nt.host, sizeof(g_nt.host), "%s", host);
 	snprintf(g_nt.status, sizeof(g_nt.status), "STARTING...");
+	g_ntDiag[0][0] = g_ntDiag[1][0] = 0;
 	g_nt.state = NETS_CONNECTING;
 	g_nt.stop = 0;
 	g_nt.lastRx = (u32)osGetTime();
@@ -4238,7 +4268,13 @@ static void menu_hud_build(void)
 		vb_text_c(b, 200, 118, 3, err ? "COULD NOT JOIN" : "CONNECTING...", err ? C_RED : C_YELLOW, true);
 		const char *msg = g_net.full ? "THE SERVER IS FULL (6 PLAYERS MAX)" : st;
 		vb_text_c(b, 200, 158, text_w(msg, 2) <= 380 ? 2 : 1, msg, C_CREAM, true);
-		vb_text_c(b, 200, 190, 1, g_serverHost, C_GREY, true);
+		if (err && g_ntDiag[0][0]) {
+			vb_text_c(b, 200, 176, 1, g_ntDiag[0], C_YELLOW, true);
+			vb_text_c(b, 200, 188, 1, g_ntDiag[1], C_YELLOW, true);
+			vb_text_c(b, 200, 210, 1, g_serverHost, C_GREY, true);
+		} else {
+			vb_text_c(b, 200, 190, 1, g_serverHost, C_GREY, true);
+		}
 	}
 	vb_flush(b, g_hudStart);
 }
