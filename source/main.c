@@ -34,7 +34,7 @@
  *    L / ZL = left hand up / down     R / ZR = right hand up / down
  *    L + ZL together ..... left hand GRABS  (R + ZR together = right hand grabs)
  *    A (hold) ............ both hands grab.  Grab = hang on a surface, or (monster) hold a runner
- *    B ................... respawn      START ... exit
+ *    B ................... respawn      START ... pause menu
  *    Touch screen ........ settings menu (in touch schemes tap SETTINGS / CLOSE)
  *
  *  OLD 3DS (O3DS) MODE   (auto-detected, or force it: menu > INPUT > CONSOLE)
@@ -418,6 +418,10 @@ static void load_game(void)
 enum { SC_MENU, SC_CONNECT, SC_GAME };
 static int  g_scene = SC_MENU;
 static char g_menuNote[80] = "";             /* a message shown on the start menu */
+static bool g_paused = false;                /* the pause menu is open (in a game, online or offline) */
+static bool g_infoOpen = false;              /* the NETWORK INFO screen is open (menu, connect screen or pause menu) */
+static bool g_quit = false;                  /* the pause menu asked to leave the whole game */
+static int  g_pauseSel = 0;                  /* highlighted row of the pause menu */
 
 /* ---------------------------------------------------------------------------
  *  ONLINE, part 1: the connection.
@@ -571,6 +575,36 @@ static int ws_peek_frame(const u8 *rx, int rxn, int cap, int *op, int *hl, int *
 
 
 
+/* ---------------------------------------------------------------------------
+ *  What each way of connecting did the last time it was tried (shown on the NETWORK INFO screen).
+ *  One slot per way (not per try), written by the network thread, read by the game under the same lock.
+ * ------------------------------------------------------------------------- */
+enum { NM_TLS_GCM, NM_TLS_CBC, NM_TLS_OLD, NM_TLS_DEFAULT, NM_SYSTEM, NM_COUNT };
+static const char *k_nmName[NM_COUNT] = { "TLS GCM", "TLS CBC", "TLS OLD", "TLS STD", "SYSTEM" };
+static int g_ntBest = -1;                                /* the way that worked last time */
+enum { NL_UNTRIED, NL_OK, NL_FAILED };
+static struct { int st; char why[72]; } g_netLog[NM_COUNT];
+
+static void nt_log_set(int method, int st, const char *why)
+{
+	if (method < 0 || method >= NM_COUNT || !g_nt.lockInit) return;
+	LightLock_Lock(&g_nt.lock);
+	g_netLog[method].st = st;
+	snprintf(g_netLog[method].why, sizeof(g_netLog[method].why), "%.71s", why);
+	LightLock_Unlock(&g_nt.lock);
+}
+
+static void nt_log_get(int method, int *st, char *why, size_t n)
+{
+	*st = NL_UNTRIED;
+	why[0] = 0;
+	if (method < 0 || method >= NM_COUNT || !g_nt.lockInit) return;
+	LightLock_Lock(&g_nt.lock);
+	*st = g_netLog[method].st;
+	snprintf(why, n, "%s", g_netLog[method].why);
+	LightLock_Unlock(&g_nt.lock);
+}
+
 #if defined(HAVE_MBEDTLS) || defined(HAVE_SSLC)
 /* ---------------------------------------------------------------------------
  *  Several ways of making the secure link.  They are tried one after the other until one gets all the way
@@ -578,10 +612,7 @@ static int ws_peek_frame(const u8 *rx, int rxn, int cap, int *op, int *hl, int *
  *     TLS GCM / CBC / OLD / STD   : the game's own TLS (mbedtls library) with four different sets of options
  *     SYSTEM                      : the 3DS's own secure-connection service (does not exist in every emulator)
  * ------------------------------------------------------------------------- */
-enum { NM_TLS_GCM, NM_TLS_CBC, NM_TLS_OLD, NM_TLS_DEFAULT, NM_SYSTEM, NM_COUNT };
-static const char *k_nmName[NM_COUNT] = { "TLS GCM", "TLS CBC", "TLS OLD", "TLS STD", "SYSTEM" };
 enum { NTR_CANCEL, NTR_ENDED, NTR_FAILED, NTR_FATAL };   /* cancelled / was online and lost it / failed to get online / failed and no other way can help */
-static int g_ntBest = -1;                                /* the way that worked last time */
 
 /* Everything below runs in the network thread.  `gen` is the number of THIS connection: when the
  * game cancels (or starts again) the number changes, and a thread of an older number quits on its own
@@ -947,7 +978,7 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 	NT_SET(NETS_ONLINE, "CONNECTED");
 	wasOnline = true;
 	g_nt.lastRx = (u32)osGetTime();
-	if (g_nt.gen == gen) g_ntBest = method;
+	if (g_nt.gen == gen) { g_ntBest = method; nt_log_set(method, NL_OK, "CONNECTED"); }
 	for (;;) {
 		if (!NT_LIVE()) break;
 
@@ -1055,6 +1086,10 @@ static void nt_thread(void *arg)
 		if (g_nt.gen == gen) g_nt.startMs = (u32)osGetTime();      /* every way gets its own time limit */
 		int rc = nt_attempt(gen, order[i], i, n, why, sizeof(why));
 		if (rc == NTR_CANCEL) break;
+		if (g_nt.gen == gen) {                                   /* remember what this way did (NETWORK INFO screen) */
+			if (rc == NTR_ENDED) { char t[72]; snprintf(t, sizeof(t), "WORKED, THEN: %.56s", why); nt_log_set(order[i], NL_OK, t); }
+			else nt_log_set(order[i], NL_FAILED, why);
+		}
 		if (g_nt.gen == gen && i < 5) snprintf(g_ntDiag[i], sizeof(g_ntDiag[i]), "%d %s: %s", i + 1, k_nmName[order[i]], why);
 		if (rc == NTR_ENDED || rc == NTR_FATAL || i == n - 1) {
 			if (g_nt.gen == gen) {
@@ -1973,7 +2008,7 @@ static int random_node(void)       /* walkable, reachable, not on a ramp */
 typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 
 #define MAX_STATIC_VERTS 7600
-#define HUD_VERTS        3600
+#define HUD_VERTS        6400
 #define UI_VERTS         4600
 static Vertex g_cpuVerts[MAX_STATIC_VERTS];
 static int    g_nVerts;
@@ -4056,6 +4091,11 @@ static void hud_build(void)
 		vb_text_sh(b, 8, 230, 1, buf, g_net.ping > 250 ? C_YELLOW : C_GREY);
 	}
 	if (g_calMsg[0]) vb_text_c(b, 200, 224, 1, g_calMsg, C_YELLOW, true);
+	if (g_paused) {                                              /* the pause menu is open */
+		vb_rect(b, 0, 0, 400, 240, (Col){ 0.0f, 0.0f, 0.0f, 0.55f });
+		vb_text_c(b, 200, 84, 5, "PAUSED", C_YELLOW, true);
+		if (g_online) vb_text_c(b, 200, 140, 1, "THE ONLINE GAME KEEPS RUNNING - YOU STAND STILL", C_CREAM, true);
+	}
 	vb_flush(b, g_hudStart);
 }
 
@@ -4259,7 +4299,7 @@ static void ui_build(void)
 				"L/ZL  R/ZR .......... HAND UP/DOWN",
 				"L+ZL OR R+ZR ........ THAT HAND GRABS",
 				"A ................... BOTH HANDS GRAB",
-				"B RESPAWN   START EXIT",
+				"B RESPAWN   START PAUSE MENU",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
 				"HOLD X: CONTROLS   Y: ARM MODE",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
@@ -4272,7 +4312,7 @@ static void ui_build(void)
 				"GYRO + D-PAD ........ LOOK",
 				"L  R ................ THAT HAND DOWN",
 				"A ................... BOTH HANDS GRAB",
-				"B RESPAWN   START EXIT",
+				"B RESPAWN   START PAUSE MENU",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
 				"HOLD X: CONTROLS   MENU: SETTINGS",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
@@ -4381,6 +4421,7 @@ static void menu_begin_online(void)
 	}
 	net_reset();
 	g_online = false;
+	g_round = 0; g_wins = g_losses = 0;
 	char why[80];
 	if (!nt_start(g_serverHost, why, sizeof(why))) { snprintf(g_menuNote, sizeof(g_menuNote), "%s", why); return; }
 	g_scene = SC_CONNECT;
@@ -4399,6 +4440,7 @@ static void return_to_menu(const char *note)
 	g_phase = PH_INTERMISSION;
 	g_msgTimer = 0;
 	g_scene = SC_MENU;
+	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_touchOwner = 0;
 	snprintf(g_menuNote, sizeof(g_menuNote), "%s", note ? note : "");
 }
 
@@ -4427,14 +4469,17 @@ static void menu_frame(u32 down)
 		if (down & KEY_DDOWN) g_menuSel = 1;
 		if (down & KEY_A) { if (g_menuSel == 0) goOnline = true; else goOffline = true; }
 		if (down & KEY_Y) server_edit();
+		if (down & KEY_X) g_infoOpen = true;
 		if (tap) {
 			if (hit(px, py, 20, 44, 280, 52)) goOnline = true;
 			else if (hit(px, py, 20, 104, 280, 52)) goOffline = true;
-			else if (hit(px, py, 20, 166, 280, 26)) server_edit();
+			else if (hit(px, py, 20, 166, 135, 26)) server_edit();
+			else if (hit(px, py, 165, 166, 135, 26)) g_infoOpen = true;
 		}
 		if (goOffline) {
 			g_online = false;
 			g_menuNote[0] = 0;
+			g_round = 0; g_wins = g_losses = 0;
 			start_round();
 			g_scene = SC_GAME;
 		} else if (goOnline) {
@@ -4453,7 +4498,8 @@ static void menu_frame(u32 down)
 			if (down & KEY_B) { nt_stop(); g_online = false; g_scene = SC_MENU; }
 			else if (tap && hit(px, py, 20, 150, 135, 44)) { nt_stop(); g_scene = SC_MENU; menu_begin_online(); }
 			else if (tap && hit(px, py, 165, 150, 135, 44)) { nt_stop(); g_online = false; g_scene = SC_MENU; }
-			else if ((tap && hit(px, py, 20, 202, 280, 26)) || (down & KEY_Y)) { nt_stop(); g_online = false; g_scene = SC_MENU; server_edit(); }
+			else if ((tap && hit(px, py, 20, 202, 135, 26)) || (down & KEY_Y)) { nt_stop(); g_online = false; g_scene = SC_MENU; server_edit(); }
+			else if ((tap && hit(px, py, 165, 202, 135, 26)) || (down & KEY_X)) g_infoOpen = true;
 		}
 	}
 }
@@ -4507,11 +4553,12 @@ static void menu_ui_build(void)
 	if (g_scene == SC_MENU) {
 		menu_btn(b, 20, 44, 280, 52, "ONLINE", 3, g_menuSel == 0);
 		menu_btn(b, 20, 104, 280, 52, "OFFLINE", 3, g_menuSel == 1);
-		menu_btn(b, 20, 166, 280, 26, "SET SERVER NAME", 1, false);
+		menu_btn(b, 20, 166, 135, 26, "SET SERVER NAME", 1, false);
+		menu_btn(b, 165, 166, 135, 26, "NET INFO", 1, false);
 		snprintf(buf, sizeof(buf), "SERVER: %s", g_serverHost[0] ? g_serverHost : "(NOT SET YET)");
 		vb_text(b, 8, 200, 1, buf, g_serverHost[0] ? C_CREAM : C_YELLOW);
 		if (g_menuNote[0]) vb_text(b, 8, 212, 1, g_menuNote, C_YELLOW);
-		vb_text(b, 8, 232, 1, "Y: SET SERVER   START: EXIT", C_GREY);
+		vb_text(b, 8, 232, 1, "Y: SET SERVER  X: NET INFO  START: EXIT", C_GREY);
 	} else {
 		char st[80];
 		int s = nt_get_status(st, sizeof(st));
@@ -4526,11 +4573,159 @@ static void menu_ui_build(void)
 		} else {
 			menu_btn(b, 20, 150, 135, 44, "TRY AGAIN", 2, true);
 			menu_btn(b, 165, 150, 135, 44, "BACK", 2, false);
-			menu_btn(b, 20, 202, 280, 26, "CHANGE SERVER NAME", 1, false);
+			menu_btn(b, 20, 202, 135, 26, "CHANGE SERVER NAME", 1, false);
+			menu_btn(b, 165, 202, 135, 26, "NET INFO", 1, false);
 			vb_text_c(b, 160, 70, 2, "NO CONNECTION", C_RED, false);
 			vb_text_c(b, 160, 100, 1, "SEE THE MESSAGE ON THE TOP SCREEN", C_GREY, false);
 		}
 	}
+	vb_flush(b, g_uiStart);
+}
+
+/* ---------------------------------------------------------------------------
+ *  NETWORK INFO screen (what each way of connecting did) and the PAUSE menu
+ * ------------------------------------------------------------------------- */
+static void info_frame(u32 down)
+{
+	touchPosition tp;
+	tp.px = 0; tp.py = 0;
+	bool tap = (down & KEY_TOUCH) != 0;
+	if (tap) hidTouchRead(&tp);
+	if ((down & (KEY_B | KEY_A)) || (tap && hit(tp.px, tp.py, 60, 190, 200, 40))) g_infoOpen = false;
+}
+
+static void info_hud_build(void)             /* top screen: the facts */
+{
+	VBuf *b = &g_hudB;
+	vb_init(b, g_hudStart, HUD_VERTS);
+	char buf[96], st[80], why[80];
+	int s = nt_get_status(st, sizeof(st));
+	const char *sn = (s == NETS_ONLINE) ? "ONLINE" : (s == NETS_CONNECTING ? "CONNECTING" : (s == NETS_ERROR ? "ERROR" : "OFF"));
+	const char *tlsVer = "NO";
+	const char *sysSsl = "NO";
+#ifdef HAVE_MBEDTLS
+	tlsVer = MBEDTLS_VERSION_STRING;
+#endif
+#ifdef HAVE_SSLC
+	sysSsl = "YES";
+#endif
+	const char *sv1 = !g_nt.lockInit ? "-" : (g_nt.socUp ? "ON" : "OFF");
+	const char *sv2 = !g_nt.lockInit ? "-" : (g_nt.sslUp ? "ON" : "OFF");
+	const char *sv3 = !g_nt.lockInit ? "-" : (g_nt.psUp ? "ON" : "OFF");
+
+	vb_rect(b, 0, 0, 400, 240, (Col){ 0.0f, 0.0f, 0.0f, 0.84f });
+	vb_text_c(b, 200, 6, 2, "NETWORK INFO", C_YELLOW, false);
+	snprintf(buf, sizeof(buf), "SERVER: %.52s", g_serverHost[0] ? g_serverHost : "(NOT SET)");
+	vb_text(b, 8, 28, 1, buf, C_CREAM);
+	snprintf(buf, sizeof(buf), "STATE: %s  %.42s", sn, st);
+	vb_text(b, 8, 40, 1, buf, s == NETS_ONLINE ? C_GREEN : (s == NETS_ERROR ? C_RED : C_CREAM));
+	snprintf(buf, sizeof(buf), "SERVICES: NETWORK %s  SYSTEM SSL %s  RANDOM %s", sv1, sv2, sv3);
+	vb_text(b, 8, 52, 1, buf, C_GREY);
+	snprintf(buf, sizeof(buf), "THIS BUILD: TLS LIBRARY %s  SYSTEM SSL %s", tlsVer, sysSsl);
+	vb_text(b, 8, 64, 1, buf, C_GREY);
+	vb_text(b, 8, 78, 1, "WAYS TO CONNECT  (RESULT OF THE LAST TRY OF EACH)", C_YELLOW);
+	for (int m = 0; m < NM_COUNT; m++) {
+		int ls;
+		nt_log_get(m, &ls, why, sizeof(why));
+		float y = 92.0f + 21.0f * (float)m;
+		snprintf(buf, sizeof(buf), "%d  %s", m + 1, k_nmName[m]);
+		vb_text(b, 8, y, 1, buf, C_WHITE);
+		vb_text(b, 100, y, 1, ls == NL_OK ? "WORKED" : (ls == NL_FAILED ? "FAILED" : "NOT TRIED"),
+				ls == NL_OK ? C_GREEN : (ls == NL_FAILED ? C_RED : C_GREY));
+		if (ls != NL_UNTRIED) {
+			snprintf(buf, sizeof(buf), "%.62s", why);
+			vb_text(b, 16, y + 9.0f, 1, buf, ls == NL_OK ? C_CREAM : C_YELLOW);
+		}
+	}
+	snprintf(buf, sizeof(buf), "LAST WAY THAT WORKED: %s", g_ntBest >= 0 ? k_nmName[g_ntBest] : "NONE YET");
+	vb_text(b, 8, 200, 1, buf, C_CREAM);
+	if (g_online) snprintf(buf, sizeof(buf), "IN AN ONLINE GAME: %d PLAYERS  PING %d MS", g_net.nPlayers, g_net.ping);
+	else          snprintf(buf, sizeof(buf), "NOT IN AN ONLINE GAME");
+	vb_text(b, 8, 212, 1, buf, C_GREY);
+	vb_text_c(b, 200, 229, 1, "B OR A = BACK", C_GREY, false);
+	vb_flush(b, g_hudStart);
+}
+
+static void info_ui_build(void)              /* bottom screen: how to read the codes + BACK */
+{
+	static const char *k_legend[] = {
+		"HOW TO READ THE CODES",
+		"S = BYTES THE 3DS SENT, R = BYTES IT GOT",
+		"ST = STEP WHERE THE SECURE HANDSHAKE STOPPED",
+		"-0X0050 = THE OTHER SIDE HUNG UP",
+		"-0X004C / -0X004E = READING / SENDING FAILED",
+		"-0X7780 = THE SERVER SENT A FATAL ALERT",
+		"SYSTEM WAY: R = BYTES THE READ CLAIMS,",
+		"N = BYTES REALLY WRITTEN (0 = FAKE: EMULATOR?)",
+		"SERVER SAID 404 = NOT THE GAME SERVER"
+	};
+	VBuf *b = &g_uiB;
+	vb_init(b, g_uiStart, UI_VERTS);
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	vb_text(b, 8, 10, 2, "NET INFO", C_YELLOW);
+	for (int i = 0; i < 9; i++) vb_text(b, 8, 46.0f + 13.0f * (float)i, 1, k_legend[i], i == 0 ? C_YELLOW : C_CREAM);
+	menu_btn(b, 60, 190, 200, 40, "BACK", 2, true);
+	vb_flush(b, g_uiStart);
+}
+
+enum { PA_RESUME, PA_INFO, PA_MENU, PA_QUIT };
+#define PAUSE_Y0    42
+#define PAUSE_STEP  48
+#define PAUSE_H     40
+
+static int pause_items(int *ids)             /* which rows the pause menu has (NET INFO only makes sense online) */
+{
+	int n = 0;
+	ids[n++] = PA_RESUME;
+	if (g_online) ids[n++] = PA_INFO;
+	ids[n++] = PA_MENU;
+	ids[n++] = PA_QUIT;
+	return n;
+}
+
+static void pause_frame(u32 down)
+{
+	if (g_infoOpen) { info_frame(down); return; }
+	touchPosition tp;
+	tp.px = 0; tp.py = 0;
+	bool tap = (down & KEY_TOUCH) != 0;
+	if (tap) hidTouchRead(&tp);
+	int ids[4];
+	int n = pause_items(ids);
+	int pick = -1;
+	if (g_pauseSel >= n) g_pauseSel = 0;
+	if (down & KEY_DUP)   g_pauseSel = (g_pauseSel + n - 1) % n;
+	if (down & KEY_DDOWN) g_pauseSel = (g_pauseSel + 1) % n;
+	if (down & KEY_A) pick = g_pauseSel;
+	if (down & KEY_B) pick = 0;                                  /* B = resume */
+	if (tap)
+		for (int i = 0; i < n; i++)
+			if (hit(tp.px, tp.py, 20, PAUSE_Y0 + i * PAUSE_STEP, 280, PAUSE_H)) { pick = i; g_pauseSel = i; }
+	if (pick < 0) return;
+	switch (ids[pick]) {
+	case PA_RESUME: g_paused = false; g_touchOwner = 0; break;
+	case PA_INFO:   g_infoOpen = true; break;
+	case PA_MENU:   return_to_menu(g_online ? "YOU LEFT THE ONLINE GAME" : NULL); break;
+	default:        g_quit = true; break;
+	}
+}
+
+static void pause_ui_build(void)
+{
+	VBuf *b = &g_uiB;
+	vb_init(b, g_uiStart, UI_VERTS);
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	vb_text(b, 8, 10, 2, "PAUSED", C_YELLOW);
+	vb_text(b, 120, 14, 1, g_online ? "ONLINE: THE GAME KEEPS RUNNING" : "OFFLINE: THE GAME IS STOPPED", C_CREAM);
+	int ids[4];
+	int n = pause_items(ids);
+	for (int i = 0; i < n; i++) {
+		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"));
+		menu_btn(b, 20, (float)(PAUSE_Y0 + i * PAUSE_STEP), 280, (float)PAUSE_H, lab, 2, i == g_pauseSel);
+	}
+	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B / START: RESUME", C_GREY);
 	vb_flush(b, g_uiStart);
 }
 
@@ -5261,7 +5456,16 @@ int main(int argc, char **argv)
 			held |= irrstKeysHeld();
 		}
 #endif
-		if (down & KEY_START) break;
+		if (down & KEY_START) {
+			if (ok && g_scene == SC_GAME) {            /* START in a game = pause menu (START again = resume) */
+				g_paused = !g_paused;
+				g_infoOpen = false;
+				g_pauseSel = 0;
+				g_touchOwner = 0;
+			} else {
+				break;                                 /* START in the menus = exit the app */
+			}
+		}
 		if (!ok) { gspWaitForVBlank(); continue; }
 
 		/* look: gyro + D-Pad (the gyro keeps running in the menus so it is warmed up when the game starts) */
@@ -5272,13 +5476,26 @@ int main(int argc, char **argv)
 		process_gyro(raw, &dyaw, &dpitch);
 
 		if (g_scene == SC_GAME) {
-			GameInput in;
-			float dpadYaw, dpadPitch;
-			read_input(&in, &dpadYaw, &dpadPitch, down, held);
-			if (g_online) net_pump();              /* what the server told us since last frame */
-			for (int st = 0; st < steps; st++)     /* snap-turns only happen once, smooth turning every step */
-				update_game(&in, dyaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch);
-			if (g_online) { net_frame(clampf(realDt, 0.0f, 0.1f)); online_watch(); }
+			if (g_paused) pause_frame(down);           /* the pause menu: resume / net info / main menu / quit */
+			if (g_quit) break;
+			if (g_scene == SC_GAME) {                  /* (not if we just went back to the main menu) */
+				GameInput in;
+				float dpadYaw = 0.0f, dpadPitch = 0.0f;
+				if (g_paused) {                        /* paused: you stand still, nothing you press reaches the game */
+					memset(&in, 0, sizeof(in));
+					dyaw = 0.0f;
+					dpitch = 0.0f;
+				} else {
+					read_input(&in, &dpadYaw, &dpadPitch, down, held);
+				}
+				if (g_online) net_pump();              /* what the server told us since last frame */
+				if (!g_paused || g_online)             /* offline the whole world stops; online it has to keep going */
+					for (int st = 0; st < steps; st++) /* snap-turns only happen once, smooth turning every step */
+						update_game(&in, dyaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch);
+				if (g_online) { net_frame(clampf(realDt, 0.0f, 0.1f)); online_watch(); }
+			}
+		} else if (g_infoOpen) {
+			info_frame(down);
 		} else {
 			menu_frame(down);
 		}
@@ -5292,8 +5509,9 @@ int main(int argc, char **argv)
 		float iod = osGet3DSliderState() * STEREO_IOD_MAX;
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        /* locks to the 60 Hz refresh */
-		if (g_scene == SC_GAME) { hud_build(); ui_build(); }      /* dynamic text, written after the GPU finished the last frame */
-		else                    { menu_hud_build(); menu_ui_build(); }
+		if (g_infoOpen)              { info_hud_build(); info_ui_build(); }      /* NETWORK INFO, on top of everything */
+		else if (g_scene == SC_GAME) { hud_build(); if (g_paused) pause_ui_build(); else ui_build(); }   /* dynamic text, written after the GPU finished the last frame */
+		else                         { menu_hud_build(); menu_ui_build(); }
 		render_eye(topL, -iod);
 		if (iod > 0.0f) render_eye(topR, iod);
 		render_bottom(bot);
