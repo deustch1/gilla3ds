@@ -24,6 +24,12 @@
  *    Type your server name once in the game (ONLINE > SET SERVER NAME) or in DEFAULT_SERVER_HOST below.
  *    Does its own TLS with the mbedtls library (devkitPro package 3ds-mbedtls; see the Makefile and build.yml).
  *
+ *  VOICE CHAT  (online only, like Gorilla Tag: just talk)
+ *    The microphone is open all the time (nothing is sent while you are quiet).  Tap the green MIC button in the
+ *    top bar of the bottom screen (or MUTE MIC in the pause menu) to mute / unmute.  Voices are positional: people
+ *    near you are loud, people far away are quiet, and you hear which side they are on.
+ *    Hearing others needs sdmc:/3ds/dspfirm.cdc on the SD card (the usual DSP firmware dump for homebrew).
+ *
  *  CONTROLS
  *    Gyro ................ look.   SELECT = recenter,  hold SELECT 1.5 s = calibrate gyro
  *    D-Pad Left/Right .... turn            D-Pad Up/Down .... look up / down
@@ -460,13 +466,16 @@ static int  g_pauseSel = 0;                  /* highlighted row of the pause men
  *  The game never waits on the network: it only reads / writes those queues.
  * ------------------------------------------------------------------------- */
 enum { NETS_OFF, NETS_CONNECTING, NETS_ONLINE, NETS_ERROR };
-#define NT_IN_N     48
+#define NT_IN_N     96        /* (voice packets share this queue) */
 #define NT_OUT_N    24
 #define NT_MSG_MAX  480        /* biggest message we accept from the server */
 #define NT_OUT_MAX  80         /* biggest message we send                   */
+#define NT_VOICE_MAX 300       /* biggest voice packet we send              */
+#define NT_VQ_N     6          /* voice packets waiting to be sent          */
 
 typedef struct { int len; u8 d[NT_MSG_MAX]; } NetMsg;
 typedef struct { int len; u8 d[NT_OUT_MAX]; } NetOutMsg;
+typedef struct { int len; u8 d[NT_VOICE_MAX]; } NetVoiceMsg;
 
 static struct {
 	volatile int state;        /* NETS_*                                        */
@@ -481,6 +490,7 @@ static struct {
 	bool      lockInit;
 	NetMsg    inq[NT_IN_N];  int inHead, inTail;
 	NetOutMsg outq[NT_OUT_N]; int outHead, outTail;
+	NetVoiceMsg vq[NT_VQ_N];  int vqHead, vqTail;      /* voice packets (oldest dropped when full) */
 	u8        pose[NT_OUT_MAX]; int poseLen; bool poseFresh;   /* only the newest pose is ever sent */
 	bool      socUp, sslUp, psUp;
 	u32      *socBuf;
@@ -559,6 +569,19 @@ static void nt_send_pose(const u8 *d, int len)            /* game -> server, new
 	memcpy(g_nt.pose, d, (size_t)len);
 	g_nt.poseLen = len;
 	g_nt.poseFresh = true;
+	LightLock_Unlock(&g_nt.lock);
+}
+
+static void nt_send_voice(const u8 *d, int len)           /* game -> server, voice packet */
+{
+	if (!g_nt.lockInit || g_nt.state != NETS_ONLINE || len <= 0 || len > NT_VOICE_MAX) return;
+	LightLock_Lock(&g_nt.lock);
+	int next = (g_nt.vqHead + 1) % NT_VQ_N;
+	if (next == g_nt.vqTail) g_nt.vqTail = (g_nt.vqTail + 1) % NT_VQ_N;      /* full: the oldest one is dropped */
+	NetVoiceMsg *m = &g_nt.vq[g_nt.vqHead];
+	m->len = len;
+	memcpy(m->d, d, (size_t)len);
+	g_nt.vqHead = next;
 	LightLock_Unlock(&g_nt.lock);
 }
 
@@ -835,7 +858,7 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 	int fd = -1, ret = 0, rxn = 0;
 	struct addrinfo hints, *res = NULL;
 	u8 rx[2048];
-	u8 txb[200];
+	u8 txb[340];
 	char req[320];
 	char host[96];
 	char et[24];
@@ -1011,9 +1034,9 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 	for (;;) {
 		if (!NT_LIVE()) break;
 
-		/* send: one-shot events first, then the newest pose */
+		/* send: one-shot events first, then the newest pose, then voice */
 		for (int guard = 0; guard < 8; guard++) {
-			u8 msg[NT_OUT_MAX];
+			u8 msg[NT_VOICE_MAX];
 			int n = 0;
 			LightLock_Lock(&g_nt.lock);
 			if (g_nt.outHead != g_nt.outTail) {
@@ -1025,6 +1048,11 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 				n = g_nt.poseLen;
 				memcpy(msg, g_nt.pose, (size_t)n);
 				g_nt.poseFresh = false;
+			} else if (g_nt.vqHead != g_nt.vqTail) {
+				NetVoiceMsg *m = &g_nt.vq[g_nt.vqTail];
+				n = m->len;
+				memcpy(msg, m->d, (size_t)n);
+				g_nt.vqTail = (g_nt.vqTail + 1) % NT_VQ_N;
 			}
 			LightLock_Unlock(&g_nt.lock);
 			if (n <= 0) break;
@@ -1161,6 +1189,7 @@ static bool nt_start(const char *host, char *why, size_t whyN)
 	LightLock_Lock(&g_nt.lock);
 	g_nt.gen++;                                   /* an older thread (if any) is ignored from now on and quits by itself */
 	g_nt.inHead = g_nt.inTail = g_nt.outHead = g_nt.outTail = 0;
+	g_nt.vqHead = g_nt.vqTail = 0;
 	g_nt.poseFresh = false;
 	snprintf(g_nt.host, sizeof(g_nt.host), "%s", host);
 	snprintf(g_nt.status, sizeof(g_nt.status), "STARTING...");
@@ -3619,6 +3648,314 @@ static void net_send_my_pose(void)
 	nt_send_pose(m, (int)sizeof(m));
 }
 
+/* ---------------------------------------------------------------------------
+ *  ONLINE, part 3: VOICE CHAT (open mic, like Gorilla Tag: just talk)
+ *
+ *  Your microphone is always listening while you are online and not muted.  When you talk, the sound is
+ *  squeezed (4-bit IMA ADPCM, 8180 Hz, about 4 KB/s), cut into ~59 ms packets and sent to the server, which
+ *  hands every packet to the other players straight away.  Silence is NOT sent (that keeps the free server plan cheap).
+ *  Everybody you hear comes out of the 3DS speakers on their own channel, and like in Gorilla Tag the voices are
+ *  positional: people close to you are loud, far away people are quiet, and you hear which side they are on.
+ *  The mute button (bottom screen, top bar, and the pause menu) switches the microphone completely off.
+ *
+ *  Needs: the microphone (every 3DS has one) and, for hearing others, the DSP firmware file sdmc:/3ds/dspfirm.cdc
+ *  (the same file every homebrew with sound uses).  Without it you can still talk, you just hear nothing.
+ * ------------------------------------------------------------------------- */
+#define VC_RATE           8180          /* mic + playback sample rate (Hz)                              */
+#define VC_FRAME          480           /* samples per voice packet (about 59 ms)                       */
+#define VC_MIC_BUF        0x4000        /* microphone ring buffer (bytes, ~1 s)                         */
+#define VC_RING           6             /* packets that can wait for playback, per speaker              */
+#define VC_SPK            (NUM_ACTORS - 1)
+#define VC_PREBUF         2             /* packets collected before a voice starts playing (smoothness) */
+#define VC_GAIN           2.0f          /* software volume boost for the (quiet) 3DS microphone         */
+#define VC_VAD_MIN        120.0f        /* quietest sound that counts as talking (raised by room noise) */
+#define VC_HANG           10            /* keep sending this many packets after you stop talking        */
+#define VC_NEAR           5.0f          /* closer than this (metres): full volume                       */
+#define VC_FAR            30.0f         /* this far away or more: quietest                              */
+#define VC_FLOOR          0.15f         /* ... which is still this loud (so nobody is totally silent)   */
+#define VOICE_START_MUTED 0             /* 1 = you start every online game muted                        */
+
+static const s16 k_imaStep[89] = {
+	7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130,
+	143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282,
+	1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+	9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+static const s8 k_imaIdx[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
+
+static u8 ima_enc(int *pred, int *idx, int s)          /* one sample -> 4 bits */
+{
+	int step = k_imaStep[*idx];
+	int diff = s - *pred;
+	int code = 0;
+	if (diff < 0) { code = 8; diff = -diff; }
+	int d = step >> 3;
+	if (diff >= step) { code |= 4; diff -= step; d += step; }
+	step >>= 1;
+	if (diff >= step) { code |= 2; diff -= step; d += step; }
+	step >>= 1;
+	if (diff >= step) { code |= 1; d += step; }
+	*pred = clampi(*pred + ((code & 8) ? -d : d), -32768, 32767);
+	*idx = clampi(*idx + k_imaIdx[code], 0, 88);
+	return (u8)code;
+}
+
+static s16 ima_dec(int *pred, int *idx, int code)      /* 4 bits -> one sample */
+{
+	int step = k_imaStep[*idx];
+	int d = step >> 3;
+	if (code & 4) d += step;
+	if (code & 2) d += step >> 1;
+	if (code & 1) d += step >> 2;
+	*pred = clampi(*pred + ((code & 8) ? -d : d), -32768, 32767);
+	*idx = clampi(*idx + k_imaIdx[code & 15], 0, 88);
+	return (s16)*pred;
+}
+
+typedef struct {
+	ndspWaveBuf wb[VC_RING];     /* packets queued for the speaker channel           */
+	int   next;                  /* which one to fill next                           */
+	bool  buffering;             /* collecting packets before playing                */
+	float lastRx, talkT;         /* when the last packet came in (game seconds)      */
+	float mixL, mixR;            /* current left / right loudness                    */
+} VcSpk;
+
+static struct {
+	bool  on, micOK, micRun, dspUp, outOK, sending;
+	u8   *micBuf;
+	u32   micSize, rd;           /* mic ring: size and where we have read up to (bytes) */
+	int   warm;                  /* frames to ignore right after the mic starts      */
+	int   pred, idx;             /* encoder state                                    */
+	int   hang;
+	u8    seq;
+	float dc, noise, level;
+	s16   prev[VC_FRAME];        /* the packet before this one (sent first when you start talking) */
+	bool  havePrev;
+	s16  *mem;                   /* playback memory (linear)                         */
+	VcSpk spk[VC_SPK];
+} g_vc;
+static bool g_vcMuted = VOICE_START_MUTED;
+
+static void voice_mic_run(bool run)
+{
+	if (!g_vc.micOK || run == g_vc.micRun) return;
+	if (run) {
+		if (R_SUCCEEDED(MICU_StartSampling(MICU_ENCODING_PCM16_SIGNED, MICU_SAMPLE_RATE_8180, 0, g_vc.micSize, true))) {
+			g_vc.micRun = true;
+			g_vc.warm = 12;                              /* ignore the first moments (old data in the buffer) */
+			g_vc.hang = 0;
+			g_vc.havePrev = false;
+		} else {
+			g_vc.micOK = false;                          /* the microphone would not start: give up on it */
+		}
+	} else {
+		MICU_StopSampling();
+		g_vc.micRun = false;
+		g_vc.sending = false;
+		g_vc.hang = 0;
+		g_vc.level = 0.0f;
+	}
+}
+
+static void voice_start(void)
+{
+	if (g_vc.on) return;
+	memset(&g_vc, 0, sizeof(g_vc));
+	g_vc.on = true;
+	g_vc.noise = 100.0f;
+
+	g_vc.micBuf = (u8 *)memalign(0x1000, VC_MIC_BUF);
+	if (g_vc.micBuf && R_SUCCEEDED(micInit(g_vc.micBuf, VC_MIC_BUF))) {
+		g_vc.micOK = true;
+		g_vc.micSize = micGetSampleDataSize() & ~1u;
+		if (g_vc.micSize == 0) g_vc.micOK = false;
+	} else {
+		free(g_vc.micBuf);
+		g_vc.micBuf = NULL;
+	}
+
+	if (R_SUCCEEDED(ndspInit())) {
+		g_vc.dspUp = true;
+		g_vc.mem = (s16 *)linearAlloc(sizeof(s16) * VC_SPK * VC_RING * VC_FRAME);
+		if (g_vc.mem) {
+			float mix[12];
+			memset(mix, 0, sizeof(mix));
+			mix[0] = mix[1] = 1.0f;
+			ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+			for (int s = 0; s < VC_SPK; s++) {
+				ndspChnReset(s);
+				ndspChnSetInterp(s, NDSP_INTERP_LINEAR);
+				ndspChnSetRate(s, (float)VC_RATE);
+				ndspChnSetFormat(s, NDSP_FORMAT_MONO_PCM16);
+				ndspChnSetMix(s, mix);
+				ndspChnSetPaused(s, true);
+				g_vc.spk[s].buffering = true;
+				g_vc.spk[s].mixL = g_vc.spk[s].mixR = 1.0f;
+				g_vc.spk[s].talkT = -100.0f;
+			}
+			g_vc.outOK = true;
+		}
+	}
+	if (g_vc.micOK && !g_vcMuted) voice_mic_run(true);
+}
+
+static void voice_stop(void)
+{
+	if (!g_vc.on) return;
+	if (g_vc.micRun) MICU_StopSampling();
+	if (g_vc.micOK) micExit();
+	free(g_vc.micBuf);
+	if (g_vc.dspUp) {
+		for (int s = 0; s < VC_SPK; s++) if (g_vc.outOK) ndspChnWaveBufClear(s);
+		ndspExit();
+	}
+	if (g_vc.mem) linearFree(g_vc.mem);
+	memset(&g_vc, 0, sizeof(g_vc));
+}
+
+static void voice_toggle_mute(void)
+{
+	g_vcMuted = !g_vcMuted;
+	if (g_vc.on) voice_mic_run(!g_vcMuted);
+}
+
+/* squeeze one packet of microphone sound and send it */
+static void voice_send_frame(const s16 *pcm, bool onset)
+{
+	u8 m[5 + VC_FRAME / 2];
+	if (onset) g_vc.pred = pcm[0];                       /* a fresh start: no old sound to slide from */
+	m[0] = 'V';
+	m[1] = g_vc.seq++;
+	m[2] = (u8)(g_vc.pred & 255);
+	m[3] = (u8)((g_vc.pred >> 8) & 255);
+	m[4] = (u8)g_vc.idx;
+	for (int i = 0; i < VC_FRAME; i += 2) {
+		u8 lo = ima_enc(&g_vc.pred, &g_vc.idx, pcm[i]);
+		u8 hi = ima_enc(&g_vc.pred, &g_vc.idx, pcm[i + 1]);
+		m[5 + i / 2] = (u8)(lo | (hi << 4));
+	}
+	nt_send_voice(m, (int)sizeof(m));
+}
+
+/* take what the microphone has recorded since last frame, find out if you are talking, send it */
+static void voice_capture(void)
+{
+	const u32 sz = g_vc.micSize;
+	u32 last = micGetLastSampleOffset();
+	if (sz == 0 || last >= sz) return;
+	last &= ~1u;
+	if (g_vc.warm > 0) { g_vc.warm--; g_vc.rd = last; return; }
+	const u32 fb = (u32)VC_FRAME * 2u;
+	u32 avail = (last + sz - g_vc.rd) % sz;
+	if (avail > fb * 4u) { g_vc.rd = (last + sz - fb) % sz; avail = fb; }       /* fell behind: skip the old sound */
+	for (int guard = 0; avail >= fb && guard < 3; guard++) {
+		s16 pcm[VC_FRAME];
+		float sum = 0.0f;
+		for (int i = 0; i < VC_FRAME; i++) {
+			u32 o = (g_vc.rd + 2u * (u32)i) % sz;
+			float sv = (float)(*(const s16 *)(g_vc.micBuf + o));
+			g_vc.dc += (sv - g_vc.dc) * 0.002f;                              /* remove the constant offset */
+			float v = clampf((sv - g_vc.dc) * VC_GAIN, -32767.0f, 32767.0f);
+			pcm[i] = (s16)v;
+			sum += fabsf(v);
+		}
+		g_vc.rd = (g_vc.rd + fb) % sz;
+		avail -= fb;
+		float avg = sum / (float)VC_FRAME;
+		g_vc.level += (avg - g_vc.level) * 0.5f;
+		/* learn how noisy the room is: talking has to be clearly louder than that */
+		if (avg < g_vc.noise * 1.5f) g_vc.noise += (avg - g_vc.noise) * 0.05f;
+		else                         g_vc.noise += (avg - g_vc.noise) * 0.002f;
+		g_vc.noise = clampf(g_vc.noise, 20.0f, 800.0f);
+		bool loud = avg > fmaxf(VC_VAD_MIN, g_vc.noise * 2.5f + 40.0f);
+		bool wasSending = g_vc.hang > 0;
+		if (loud) g_vc.hang = VC_HANG; else if (g_vc.hang > 0) g_vc.hang--;
+		g_vc.sending = g_vc.hang > 0;
+		if (g_vc.sending) {
+			if (!wasSending && g_vc.havePrev) voice_send_frame(g_vc.prev, true);   /* the start of the word */
+			voice_send_frame(pcm, !wasSending && !g_vc.havePrev);
+		}
+		memcpy(g_vc.prev, pcm, sizeof(pcm));
+		g_vc.havePrev = true;
+	}
+}
+
+/* a voice packet from another player.  p = seq, predictor (2 bytes), step index, then the 4-bit samples */
+static void voice_receive(int slot, const u8 *p, int len)
+{
+	if (!g_vc.outOK || slot < 1 || slot > VC_SPK || len < 5) return;
+	VcSpk *sp = &g_vc.spk[slot - 1];
+	int dl = len - 4;
+	if (dl > VC_FRAME / 2) dl = VC_FRAME / 2;
+	int w = sp->next;
+	ndspWaveBuf *wb = &sp->wb[w];
+	if (wb->status == NDSP_WBUF_QUEUED || wb->status == NDSP_WBUF_PLAYING) return;   /* too many waiting: drop this one */
+	s16 *dst = g_vc.mem + ((slot - 1) * VC_RING + w) * VC_FRAME;
+	int pred = (int)(s16)(u16)(p[1] | (p[2] << 8));
+	int idx = clampi(p[3], 0, 88);
+	for (int i = 0; i < dl; i++) {
+		dst[2 * i]     = ima_dec(&pred, &idx, p[4 + i] & 15);
+		dst[2 * i + 1] = ima_dec(&pred, &idx, p[4 + i] >> 4);
+	}
+	wb->data_pcm16 = dst;
+	wb->nsamples = (u32)(dl * 2);
+	wb->looping = false;
+	wb->offset = 0;
+	DSP_FlushDataCache(dst, (u32)(dl * 2 * (int)sizeof(s16)));
+	ndspChnWaveBufAdd(slot - 1, wb);
+	sp->next = (w + 1) % VC_RING;
+	sp->lastRx = g_time;
+	sp->talkT = g_time;
+}
+
+/* every frame: voices from far away are quieter, voices to your left / right come from that side,
+ * and a voice only starts once a couple of packets are waiting (so a slow network does not make it stutter) */
+static void voice_out_update(void)
+{
+	const Actor *me = &g_act[0];
+	const V3 rightV = v3(cosf(me->yaw), 0.0f, -sinf(me->yaw));
+	for (int s = 0; s < VC_SPK; s++) {
+		VcSpk *sp = &g_vc.spk[s];
+		int q = 0;
+		for (int w = 0; w < VC_RING; w++)
+			if (sp->wb[w].status == NDSP_WBUF_QUEUED || sp->wb[w].status == NDSP_WBUF_PLAYING) q++;
+		const int slot = s + 1;
+		if ((q > 0 || g_time - sp->talkT < 0.5f) && g_nr[slot].used) {
+			V3 d = v3sub(g_act[slot].pos, me->pos);
+			float dist = v3len(d);
+			float vol = 1.0f;
+			if (dist > VC_NEAR) vol = 1.0f - (1.0f - VC_FLOOR) * clampf((dist - VC_NEAR) / (VC_FAR - VC_NEAR), 0.0f, 1.0f);
+			float pan = (dist > 1.0f) ? v3dot(v3mul(d, 1.0f / dist), rightV) : 0.0f;
+			float l = vol * (pan > 0.0f ? 1.0f - 0.6f * pan : 1.0f);
+			float r = vol * (pan < 0.0f ? 1.0f + 0.6f * pan : 1.0f);
+			if (fabsf(l - sp->mixL) > 0.02f || fabsf(r - sp->mixR) > 0.02f) {
+				float mix[12];
+				memset(mix, 0, sizeof(mix));
+				mix[0] = l; mix[1] = r;
+				ndspChnSetMix(s, mix);
+				sp->mixL = l; sp->mixR = r;
+			}
+		}
+		if (sp->buffering) {
+			if (q >= VC_PREBUF || (q >= 1 && g_time - sp->lastRx > 0.12f)) { ndspChnSetPaused(s, false); sp->buffering = false; }
+		} else if (q == 0) {
+			ndspChnSetPaused(s, true);
+			sp->buffering = true;
+		}
+	}
+}
+
+/* once per rendered frame while online */
+static void voice_frame(void)
+{
+	if (!g_vc.on) return;
+	if (g_vc.micOK) {
+		voice_mic_run(!g_vcMuted);
+		if (g_vc.micRun) voice_capture();
+	}
+	if (g_vc.outOK) voice_out_update();
+}
+
 /* the server's world snapshot: players present, round clock, who is the monster, who is alive, poses */
 static void net_on_snapshot(const u8 *m, int len)
 {
@@ -3677,7 +4014,7 @@ static void net_on_snapshot(const u8 *m, int len)
 		off += 1 + POSE_LEN;
 	}
 
-	if (g_scene == SC_CONNECT) { g_scene = SC_GAME; g_menuNote[0] = 0; }
+	if (g_scene == SC_CONNECT) { g_scene = SC_GAME; g_menuNote[0] = 0; voice_start(); }
 }
 
 /* one message from the server */
@@ -3717,6 +4054,12 @@ static void net_handle(const u8 *m, int len)
 			set_msg("YOU WERE THROWN!", 45);
 		}
 		break;
+	case 'V':                                          /* voice from another player: id seq predictor index data... */
+		if (len >= 7 && g_vc.on) {
+			int vs = net_slot_of(m[1]);
+			if (vs > 0) voice_receive(vs, m + 2, len - 2);
+		}
+		break;
 	case 'p':
 		if (len >= 3 && (u16)(m[1] | (m[2] << 8)) == g_net.pingSeq) {
 			g_net.ping = (int)(osGetTime() - g_net.pingSentAt);
@@ -3737,6 +4080,7 @@ static void net_pump(void)
 static void net_frame(float dt)
 {
 	if (g_nt.state != NETS_ONLINE || g_net.myId < 0 || !g_net.gotSnap) return;
+	voice_frame();
 	if (g_net.holdGrace > 0.0f) g_net.holdGrace -= dt;
 	g_net.sendT -= dt;
 	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); }
@@ -4042,6 +4386,30 @@ static void vb_flush(const VBuf *b, int start)
 	if (b->n > 0) GSPGPU_FlushDataCache(g_vbo + start, (u32)(sizeof(Vertex) * (size_t)b->n));
 }
 
+/* voice chat on the top screen: your mic state + who is talking */
+static void voice_hud(VBuf *b)
+{
+	if (!g_vc.on) return;
+	const char *t;
+	Col c;
+	if (!g_vc.micOK)     { t = "NO MIC"; c = C_GREY; }
+	else if (g_vcMuted)  { t = "MIC MUTED"; c = C_RED; }
+	else if (g_vc.sending) { t = "MIC: TALKING"; c = C_GREEN; }
+	else                 { t = "MIC ON"; c = C_CREAM; }
+	vb_text_sh(b, 8, 206, 1, t, c);
+	if (g_vc.micOK && !g_vcMuted) vb_bar(b, 8, 217, 70, 5, g_vc.level / 2500.0f, g_vc.sending ? C_GREEN : C_GREY);
+	if (!g_vc.outOK) vb_text_sh(b, 8, 196, 1, "NO SOUND (DSPFIRM)", C_YELLOW);
+	char buf[64];
+	int n = snprintf(buf, sizeof(buf), "TALKING:");
+	bool any = false;
+	for (int s = 0; s < VC_SPK; s++)
+		if (g_time - g_vc.spk[s].talkT < 0.4f && g_nr[s + 1].used && n < (int)sizeof(buf) - 8) {
+			n += snprintf(buf + n, sizeof(buf) - (size_t)n, " P%d", net_id_of_slot(s + 1) + 1);
+			any = true;
+		}
+	if (any) vb_text_sh(b, 392.0f - (float)text_w(buf, 1), 40, 1, buf, C_YELLOW);
+}
+
 /* ---------------------------------------------------------------------------
  *  Top-screen HUD
  * ------------------------------------------------------------------------- */
@@ -4148,6 +4516,7 @@ static void hud_build(void)
 	if (g_online) {                                              /* connection info, bottom left */
 		snprintf(buf, sizeof(buf), "ONLINE  %d PLAYERS  PING %d", g_net.nPlayers, g_net.ping);
 		vb_text_sh(b, 8, 230, 1, buf, g_net.ping > 250 ? C_YELLOW : C_GREY);
+		voice_hud(b);
 	}
 	if (g_calMsg[0]) vb_text_c(b, 200, 224, 1, g_calMsg, C_YELLOW, true);
 	if (g_paused) {                                              /* the pause menu is open */
@@ -4274,6 +4643,11 @@ static void ui_tap(int px, int py)
 	}
 }
 
+static bool in_mic_button(int px, int py)          /* MIC / MUTE in the top bar (online only) */
+{
+	return g_online && px >= 160 && px < 212 && py < 26;
+}
+
 static bool in_menu_button(int px, int py)         /* MENU / CLOSE at the top right */
 {
 	return eff_scheme() != SCHEME_DUAL && px >= 222 && py < 32;
@@ -4305,6 +4679,11 @@ static void ui_build(void)
 	else if (g_phase == PH_RUNNING)  snprintf(buf, sizeof(buf), "TIME %d:%02d   RUNNERS LEFT %d", secs / 60, secs % 60, count_runners());
 	else                             snprintf(buf, sizeof(buf), "ROUND OVER  NEXT IN %d", secs);
 	vb_text(b, 8, 23, 1, buf, C_CREAM);
+	if (g_online) {                                           /* MIC button: green = on, red = muted */
+		const Col dark = { 0.05f, 0.04f, 0.02f, 1.0f };
+		vb_rect(b, 160, 4, 52, 18, g_vcMuted ? C_RED : C_GREEN);
+		vb_text_c(b, 186, 5, 2, g_vcMuted ? "MUTE" : "MIC", dark, false);
+	}
 	if (eff_scheme() != SCHEME_DUAL) {
 		vb_rect(b, 222, 4, 92, 24, g_menuOpen ? C_PANEL2 : C_YELLOW);
 		vb_text_c(b, 268, 8, 2, g_menuOpen ? "CLOSE" : "MENU", g_menuOpen ? C_CREAM : (Col){ 0.05f, 0.04f, 0.02f, 1.0f }, false);
@@ -4744,15 +5123,16 @@ static void info_ui_build(void)              /* bottom screen: how to read the c
 	vb_flush(b, g_uiStart);
 }
 
-enum { PA_RESUME, PA_INFO, PA_MENU, PA_QUIT };
+enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT };
 #define PAUSE_Y0    42
-#define PAUSE_STEP  48
-#define PAUSE_H     40
+#define PAUSE_STEP  38
+#define PAUSE_H     32
 
 static int pause_items(int *ids)             /* which rows the pause menu has (NET INFO only makes sense online) */
 {
 	int n = 0;
 	ids[n++] = PA_RESUME;
+	if (g_online) ids[n++] = PA_MIC;
 	if (g_online) ids[n++] = PA_INFO;
 	ids[n++] = PA_MENU;
 	ids[n++] = PA_QUIT;
@@ -4766,7 +5146,7 @@ static void pause_frame(u32 down)
 	tp.px = 0; tp.py = 0;
 	bool tap = (down & KEY_TOUCH) != 0;
 	if (tap) hidTouchRead(&tp);
-	int ids[4];
+	int ids[5];
 	int n = pause_items(ids);
 	int pick = -1;
 	if (g_pauseSel >= n) g_pauseSel = 0;
@@ -4780,6 +5160,7 @@ static void pause_frame(u32 down)
 	if (pick < 0) return;
 	switch (ids[pick]) {
 	case PA_RESUME: g_paused = false; g_touchOwner = 0; break;
+	case PA_MIC:    voice_toggle_mute(); break;
 	case PA_INFO:   g_infoOpen = true; break;
 	case PA_MENU:   return_to_menu(g_online ? "YOU LEFT THE ONLINE GAME" : NULL); break;
 	default:        g_quit = true; break;
@@ -4794,10 +5175,10 @@ static void pause_ui_build(void)
 	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
 	vb_text(b, 8, 10, 2, "PAUSED", C_YELLOW);
 	vb_text(b, 120, 14, 1, g_online ? "ONLINE: THE GAME KEEPS RUNNING" : "OFFLINE: THE GAME IS STOPPED", C_CREAM);
-	int ids[4];
+	int ids[5];
 	int n = pause_items(ids);
 	for (int i = 0; i < n; i++) {
-		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"));
+		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME")));
 		menu_btn(b, 20, (float)(PAUSE_Y0 + i * PAUSE_STEP), 280, (float)PAUSE_H, lab, 2, i == g_pauseSel);
 	}
 	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B / START: RESUME", C_GREY);
@@ -4913,7 +5294,8 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	/* who owns a new touch: the menu button / menu, or the arms */
 	if (down & KEY_TOUCH) {
 		int px = tp.px, py = tp.py;
-		if (in_menu_button(px, py))     { g_menuOpen = !g_menuOpen; g_touchOwner = 2; }
+		if (in_mic_button(px, py))      { voice_toggle_mute(); g_touchOwner = 2; }
+		else if (in_menu_button(px, py)) { g_menuOpen = !g_menuOpen; g_touchOwner = 2; }
 		else if (ui_visible())          { ui_tap(px, py);          g_touchOwner = 2; }
 		else                            { g_touchOwner = 1; }
 	}
@@ -5648,6 +6030,8 @@ int main(int argc, char **argv)
 			menu_frame(down);
 		}
 
+		if (g_vc.on && !(g_online && g_scene == SC_GAME)) voice_stop();      /* left the online game: microphone + speakers off */
+
 		/* settings auto-save (debounced so rapid taps make one write) */
 		if (g_saveDirty && --g_saveDelay <= 0) save_game();
 
@@ -5668,6 +6052,7 @@ int main(int argc, char **argv)
 
 	if (g_saveDirty) save_game();
 	nt_shutdown();
+	voice_stop();
 	HIDUSER_DisableGyroscope();
 #ifdef HAVE_IRRST
 	if (g_irrstOn) irrstExit();
