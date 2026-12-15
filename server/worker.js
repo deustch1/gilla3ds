@@ -13,8 +13,8 @@
 //  Nothing runs while nobody is playing (a Durable Object sleeps and costs nothing).
 //
 //  Message layout (all binary).  POSE = 36 bytes, see main.c "ONLINE, part 2".
-//    client -> server : 'P' POSE | 'R' victim | 'H' victim vx vy vz (i16 x100) | 'p' seqLo seqHi
-//    server -> client : 'W' id proto | 'T' snapshot | 'R' victim by | 'H' victim vx vy vz | 'p' seq | 'F'
+//    client -> server : 'P' POSE | 'R' victim | 'H' victim vx vy vz (i16 x100) | 'p' seqLo seqHi | 'V' seq predLo predHi index data...
+//    server -> client : 'W' id proto | 'T' snapshot | 'R' victim by | 'H' victim vx vy vz | 'p' seq | 'F' | 'V' sender seq predLo predHi index data...
 //    snapshot 'T'     : [0]'T' [1]phase [2,3]round [4]monster [5]flags(bit0 = monster won)
 //                       [6,7]time left in 1/10 s [8]presentMask [9]aliveMask [10]seed [11]count
 //                       then count x ( id, POSE[36] )
@@ -134,7 +134,7 @@ export class Room {
   onMessage(p, data) {
     if (!(data instanceof ArrayBuffer)) return;
     const b = new Uint8Array(data);
-    if (b.length < 1 || b.length > 64) return;
+    if (b.length < 1 || b.length > 300) return;      // (voice packets are ~245 bytes, everything else is small)
     p.seen = Date.now();
     switch (b[0]) {
       case 0x50:                                           // 'P' pose
@@ -150,8 +150,20 @@ export class Room {
         }
         break;
       case 0x70:                                           // 'p' ping: echo
-        try { p.ws.send(b); } catch (e) {}
+        if (b.length <= 8) { try { p.ws.send(b); } catch (e) {} }
         break;
+      case 0x56: {                                         // 'V' voice: hand it to everybody else right away
+        if (b.length < 6) break;
+        const now = Date.now();
+        if (now - (p.lastVoice || 0) < 25) break;          // at most ~40 packets a second per player
+        p.lastVoice = now;
+        const out = new Uint8Array(b.length + 1);          // 'V' sender seq predictor(2) index data...
+        out[0] = 0x56;
+        out[1] = p.id;
+        out.set(b.subarray(1), 2);
+        for (const s of this.slots) if (s && s !== p) { try { s.ws.send(out); } catch (e) {} }
+        break;
+      }
     }
   }
 
@@ -248,4 +260,4 @@ export class Room {
     }
     for (const s of this.slots) if (s) { try { s.ws.send(msg); } catch (e) {} }
   }
-        }
+  }
