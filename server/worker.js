@@ -2,6 +2,7 @@
 //  Gilla 3DS game server  -  runs for free on Cloudflare Workers (+ one Durable Object)
 //
 //  It is a "relay + referee":
+//    * there are several separate rooms of 6 players; a new player is put in the first room with space
 //    * every 3DS connects with a WebSocket to  wss://<your-worker>/ws
 //    * each 3DS sends its own pose ~15x a second; the server bundles everybody's poses into
 //      one snapshot and sends it back ~15x a second
@@ -31,6 +32,8 @@ const SILENT_MS = 8000;           // a 3DS that sends nothing for this long is d
 
 const WAIT = 0, INTER = 1, RUN = 2, END = 3;
 
+const MAX_ROOMS = 8;              // how many separate 6-player rooms exist (8 rooms = 48 players)
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -38,9 +41,26 @@ export default {
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response("This is the Gilla 3DS game server. Start the game on your 3DS and pick ONLINE.\n", { status: 426 });
       }
-      // everybody shares ONE lobby
-      const stub = env.ROOM.get(env.ROOM.idFromName("lobby"));
-      return stub.fetch(request);
+      // put the player in the first room that still has space (room 1 fills first, then room 2, ...)
+      let chosen = 0;
+      for (let i = 0; i < MAX_ROOMS; i++) {
+        try {
+          const r = await env.ROOM.get(env.ROOM.idFromName("room-" + i)).fetch("https://room/status");
+          if (parseInt(await r.text(), 10) < MAX_PLAYERS) { chosen = i; break; }
+        } catch (e) { /* ignore, try the next room */ }
+      }
+      // (if every room is full the player goes to room 0, which tells the game "full")
+      return env.ROOM.get(env.ROOM.idFromName("room-" + chosen)).fetch(request);
+    }
+    if (url.pathname === "/status") {
+      let out = "Gilla 3DS game server\n";
+      for (let i = 0; i < MAX_ROOMS; i++) {
+        try {
+          const r = await env.ROOM.get(env.ROOM.idFromName("room-" + i)).fetch("https://room/status");
+          out += "room " + (i + 1) + ": " + (await r.text()) + " / " + MAX_PLAYERS + " players\n";
+        } catch (e) {}
+      }
+      return new Response(out, { headers: { "content-type": "text/plain" } });
     }
     return new Response("Gilla 3DS game server is running.\n", { headers: { "content-type": "text/plain" } });
   },
@@ -67,6 +87,9 @@ export class Room {
   }
 
   async fetch(request) {
+    if (request.headers.get("Upgrade") !== "websocket") {      // not a player: the Worker is asking how many are in this room
+      return new Response(String(popcount(this.present)));
+    }
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -225,4 +248,4 @@ export class Room {
     }
     for (const s of this.slots) if (s) { try { s.ws.send(msg); } catch (e) {} }
   }
-      }
+        }
