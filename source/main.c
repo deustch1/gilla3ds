@@ -37,6 +37,15 @@
  *    B ................... respawn      START ... pause menu
  *    Touch screen ........ settings menu (in touch schemes tap SETTINGS / CLOSE)
  *
+ *  MOVEMENT STYLES   (menu > MOVE tab)
+ *    ARM PUSH   : the classic Gorilla-Tag way (push off walls and floors with your hands).
+ *    STICK WALK : Circle Pad walks, C-Stick looks (SWAPPED sticks = left-handed).  Gyro + D-Pad also look.
+ *    D-PAD WALK : D-Pad walks, C-Stick / Circle Pad looks.
+ *    FAIRNESS   : every walking style is the SAME body the bots use: same top speed (runner / monster), same
+ *                 look-speed cap, no jumping, no climbing, no flying, little air control, and the same arm
+ *                 reach / arm speed.  R / ZR / A = grab, L / ZL = pull the held person apart.
+ *                 ONLINE: arm reach and arm speed are fixed to 1.0x for everybody.
+ *
  *  OLD 3DS (O3DS) MODE   (auto-detected, or force it: menu > INPUT > CONSOLE)
  *    An old 3DS has no C-Stick and no ZL / ZR, so in this mode:
  *    Circle Pad / touch screen aim the hands, L = left hand DOWN, R = right hand DOWN,
@@ -158,6 +167,8 @@ extern const u32 vshader_shbin_size;
 #define WALL_BOUNCE        0.25f    /* how hard a wall slap pushes you away  */
 #define ELBOW_R            0.055f   /* drawn elbow joint radius              */
 #define BOT_ACCEL_T        0.10f    /* bots: time (s) to reach their walking speed */
+#define WALK_RUN_SPEED     3.5f     /* top walking speed of a runner (bots AND every walking style) */
+#define WALK_MONSTER_SPEED 3.9f     /* top walking speed of the monster                             */
 
 #define GYRO_RAW_PER_DPS   14.375f
 #define GYRO_DEADZONE_DPS  1.0f
@@ -305,6 +316,7 @@ enum { SCHEME_DUAL, SCHEME_PADTOUCH, SCHEME_ALTTOUCH, NUM_SCHEMES };
 enum { DPAD_SMOOTH, DPAD_SNAP45, DPAD_SNAP90 };
 enum { FOV_NORMAL, FOV_WIDE, FOV_DYNAMIC };
 enum { CONSOLE_AUTO, CONSOLE_NEW, CONSOLE_OLD };
+enum { MOVE_ARMS, MOVE_STICKS, MOVE_DPAD };
 
 typedef struct {
 	int armSpeed;    /* 0..6  -> 0.50x .. 2.00x (0.25 steps) */
@@ -319,18 +331,25 @@ typedef struct {
 	int fovMode;     /* FOV_*                                 */
 	int furSkin;     /* 0..5                                  */
 	int console;     /* CONSOLE_*  (AUTO / NEW 3DS / OLD 3DS)  */
+	int moveStyle;   /* MOVE_*  (ARM PUSH / STICK WALK / D-PAD WALK) */
+	int lookSpeed;   /* 0..6  -> 70 .. 190 degrees/s for stick look */
+	int invertY;     /* 0 NORMAL, 1 INVERTED (stick look up / down) */
 } Settings;
 
-static Settings g_set = { 2, 2, 3, 1, 4, SCHEME_DUAL, 0, 0, DPAD_SMOOTH, FOV_NORMAL, 0, CONSOLE_AUTO };
+static Settings g_set = { 2, 2, 3, 1, 4, SCHEME_DUAL, 0, 0, DPAD_SMOOTH, FOV_NORMAL, 0, CONSOLE_AUTO, MOVE_ARMS, 3, 0 };
 static bool g_saveDirty = false;
 static int  g_saveDelay = 0;
 static char g_saveStatus[32] = "SAVE: --";
 
-static float st_armSpeed(void)  { return 0.50f + 0.25f * (float)g_set.armSpeed; }
-static float st_reach(void)     { return 0.80f + 0.10f * (float)g_set.armReach; }
+static bool  g_online = false;      /* playing an online game (no bots)  */
+/* ONLINE the arm reach and arm speed are the same for everybody (1.0x), so nobody gets an edge from a setting */
+static float st_armSpeed(void)  { return g_online ? 1.0f : 0.50f + 0.25f * (float)g_set.armSpeed; }
+static float st_reach(void)     { return g_online ? 1.0f : 0.80f + 0.10f * (float)g_set.armReach; }
 static float st_csBoost(void)   { return 1.00f + 0.25f * (float)g_set.csBoost; }
 static float st_deadzone(void)  { return 0.05f + 0.05f * (float)g_set.deadzone; }
 static float st_gyro(void)      { return 0.25f * (float)g_set.gyro; }
+static float st_lookdps(void)   { return 70.0f + 20.0f * (float)g_set.lookSpeed; }
+static bool  walk_style(void)   { return g_set.moveStyle != MOVE_ARMS; }
 
 static void mark_dirty(void) { g_saveDirty = true; g_saveDelay = 24; }
 
@@ -347,16 +366,19 @@ static void apply_console_mode(void)
 {
 	g_o3ds = (g_set.console == CONSOLE_OLD) || (g_set.console == CONSOLE_AUTO && g_hwOld);
 }
-static int  eff_scheme(void)    { return (g_o3ds && g_set.scheme == SCHEME_DUAL) ? SCHEME_PADTOUCH : g_set.scheme; }
+static int  base_scheme(void)   { return (g_o3ds && g_set.scheme == SCHEME_DUAL) ? SCHEME_PADTOUCH : g_set.scheme; }
+/* the walking styles do not use the touch screen for the arms, so the bottom screen shows the menu all the time */
+static int  eff_scheme(void)    { return walk_style() ? SCHEME_DUAL : base_scheme(); }
 static bool eff_autoReset(void) { return g_o3ds || g_set.autoReset != 0; }
 
 #define SAVE_MAGIC   0x33445447u      /* "GTD3" */
-#define SAVE_VERSION 3u
-#define SAVE_FIELDS  12
+#define SAVE_VERSION 4u
+#define SAVE_FIELDS  15
+#define SAVE_FIELDS_V3 12             /* version 3 saves (before the movement styles) still load */
 #define SAVE_FIELDS_V2 11             /* version 2 saves (before CONSOLE existed) still load */
 #define SAVE_WORDS   (2 + SAVE_FIELDS + 1)
 
-static const int k_setMax[SAVE_FIELDS] = { 6, 6, 6, 5, 8, 2, 1, 1, 2, 2, 5, 2 };
+static const int k_setMax[SAVE_FIELDS] = { 6, 6, 6, 5, 8, 2, 1, 1, 2, 2, 5, 2, 2, 6, 1 };
 
 static int *setting_slot(int i)
 {
@@ -367,7 +389,10 @@ static int *setting_slot(int i)
 	case 6: return &g_set.autoReset; case 7: return &g_set.stickSwap;
 	case 8: return &g_set.dpadMode;  case 9: return &g_set.fovMode;
 	case 10: return &g_set.furSkin;
-	default: return &g_set.console;
+	case 11: return &g_set.console;
+	case 12: return &g_set.moveStyle;
+	case 13: return &g_set.lookSpeed;
+	default: return &g_set.invertY;
 	}
 }
 
@@ -404,6 +429,7 @@ static void load_game(void)
 	fclose(f);
 	int nf = -1;                                   /* how many settings this file holds */
 	if (bytes == sizeof(s) && s[1] == SAVE_VERSION) nf = SAVE_FIELDS;
+	else if (bytes == (size_t)(2 + SAVE_FIELDS_V3 + 1) * 4u && s[1] == 3u) nf = SAVE_FIELDS_V3;
 	else if (bytes == (size_t)(2 + SAVE_FIELDS_V2 + 1) * 4u && s[1] == 2u) nf = SAVE_FIELDS_V2;
 	if (s[0] != SAVE_MAGIC || nf < 0 || s[2 + nf] != save_check(s, (size_t)(2 + nf))) {
 		snprintf(g_saveStatus, sizeof(g_saveStatus), "BAD SAVE IGNORED");
@@ -456,7 +482,6 @@ static struct {
 	u32      *socBuf;
 } g_nt;
 
-static bool g_online = false;      /* playing an online game (no bots)  */
 static char g_ntDiag[5][72];       /* one line per way of connecting for the connect-error screen (what happened) */
 
 static void nt_set(int state, const char *fmt, ...)
@@ -2228,6 +2253,8 @@ typedef struct {
 	bool  grabH[2];     /* that hand grabs                                 */
 	bool  kin;          /* bots: body walks at (mx,mz) instead of pushing off hands */
 	float mx, mz;       /* bots: wanted horizontal body velocity (m/s, world axes)  */
+	bool  walker;       /* a walking player (stick / D-Pad): the same walking body the bots have, steered by wx / wz */
+	float wx, wz;       /* wanted walk direction in the body's own frame (x right, z forward), length 0..1 */
 } GameInput;
 
 #define NUM_BOTS    5
@@ -2238,7 +2265,7 @@ typedef struct {
 	float yaw, pitch;             /* radians                                     */
 	Hand  hand[2];
 	float reach, aspeed;          /* arm length / arm speed multipliers          */
-	bool  alive, monster, injured;
+	bool  alive, monster, injured, ground;   /* ground: touching a floor-like surface this frame */
 	int   skin;
 	int   holder;                 /* monster actor holding me, or -1             */
 	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
@@ -2596,6 +2623,7 @@ static void body_collide(Actor *a, bool friction)
 		}
 		if (!any) break;
 	}
+	a->ground = onSurface;
 	if (a->fly > 0.0f && onSurface && a->fly < THROW_FLY_T - 0.25f && v3len(a->vel) < 2.0f)
 		end_flight(a);                              /* came to rest on the floor */
 	if (onSurface && friction) {                    /* ground friction: once per frame */
@@ -2635,7 +2663,7 @@ static void place_actor(int e, int node)
 }
 
 /* One fixed 1/60 s simulation step for one actor.  dyaw/dpitch = look change (radians). */
-static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
+static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 {
 	Actor *a = &g_act[e];
 	const float dt = DT;
@@ -2648,6 +2676,15 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 
 	a->yaw = wrap_pi(a->yaw + dyaw);
 	a->pitch = clampf(a->pitch + dpitch, -1.50f, 1.50f);
+	GameInput gin = *in0;                         /* a walking player = a body that walks exactly like the bots */
+	if (gin.walker) {
+		float wspd = a->monster ? WALK_MONSTER_SPEED : WALK_RUN_SPEED;   /* the SAME for every walking style */
+		V3 w = yaw_rot(v3(gin.wx, 0.0f, gin.wz), a->yaw);
+		gin.kin = true;
+		gin.mx = w.x * wspd;
+		gin.mz = w.z * wspd;
+	}
+	const GameInput *in = &gin;
 	if (a->stun > 0.0f) a->stun -= dt;
 	if (a->holder < 0 && a->stretch != 1.0f) a->stretch += (1.0f - a->stretch) * 0.25f;   /* a body springs back once it is let go */
 	if (a->fly > 0.0f) {                                    /* thrown: flight timer */
@@ -2798,6 +2835,7 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
 		v.y -= GRAVITY * dt;
 		if (a->fly <= 0.0f) {                              /* thrown bots are balls in the air: no walking */
 			float k = 1.0f - expf(-dt / BOT_ACCEL_T);
+			if (in->walker && !a->ground) k *= 0.12f;      /* a walking player has hardly any air control */
 			v.x += (in->mx - v.x) * k;
 			v.z += (in->mz - v.z) * k;
 		}
@@ -2900,8 +2938,8 @@ static void actor_step(int e, const GameInput *in, float dyaw, float dpitch)
  *             reach before them, and pick a new one as soon as it gets unsafe.
  *    MONSTER  always chases the closest runner (by path), lunges, holds, rips.
  * ------------------------------------------------------------------------- */
-#define BOT_FLEE_SPEED    3.5f
-#define BOT_MONSTER_SPEED 3.9f
+#define BOT_FLEE_SPEED    WALK_RUN_SPEED
+#define BOT_MONSTER_SPEED WALK_MONSTER_SPEED
 #define BOT_STANCE_Y      (-0.55f)  /* hand height while planted on the floor   */
 #define BOT_LIFT_Y        (-0.36f)  /* hand height while swinging forward       */
 #define BOT_SPREAD        0.22f     /* hands this far out from the shoulders    */
@@ -4080,8 +4118,13 @@ static void hud_build(void)
 		int vi = me->hand[0].held >= 0 ? me->hand[0].held : me->hand[1].held;
 		if (vi >= 0) {
 			bool both = (me->hand[0].held == vi && me->hand[1].held == vi);
-			vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH BOTH HANDS TO RIP", C_CREAM, true);
-			vb_text_c(b, 200, 198, 1, "OR SWING AND LET GO TO THROW", C_YELLOW, true);
+			if (walk_style()) {
+				vb_text_c(b, 200, 178, 2, both ? "HOLD L TO PULL APART + RIP" : "HOLD R TO GRAB BOTH HANDS", C_CREAM, true);
+				vb_text_c(b, 200, 198, 1, "OR TURN FAST AND LET GO TO THROW", C_YELLOW, true);
+			} else {
+				vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH BOTH HANDS TO RIP", C_CREAM, true);
+				vb_text_c(b, 200, 198, 1, "OR SWING AND LET GO TO THROW", C_YELLOW, true);
+			}
 			vb_bar(b, 100, 216, 200, 9, g_act[vi].tear, C_RED);
 		}
 	}
@@ -4103,14 +4146,14 @@ static void hud_build(void)
  *  Bottom-screen menu (touch).  Layout constants are shared by drawing + input.
  * ------------------------------------------------------------------------- */
 enum { ID_ARMSPEED, ID_REACH, ID_CSBOOST, ID_DEADZONE, ID_GYRO,
-       ID_SCHEME, ID_AUTORESET, ID_SWAP, ID_DPAD, ID_FOV, ID_FUR, ID_CONSOLE, ID_CALIB };
+       ID_SCHEME, ID_AUTORESET, ID_SWAP, ID_DPAD, ID_FOV, ID_FUR, ID_CONSOLE, ID_MOVE, ID_LOOKSPD, ID_INVY, ID_CALIB };
 enum { UK_NONE, UK_SLIDER, UK_TOGGLE, UK_BUTTON };
 typedef struct { int kind; const char *label; int id; int new3dsOnly; } UiItem;   /* new3dsOnly: hidden in O3DS mode */
 
-#define UI_NPAGES   4
+#define UI_NPAGES   5
 #define UI_TAB_Y    38
 #define UI_TAB_H    24
-#define UI_TAB_STEP 77
+#define UI_TAB_STEP 62
 #define UI_ROW_Y0   68
 #define UI_ROW_STEP 30
 
@@ -4118,14 +4161,15 @@ static const UiItem k_pages[UI_NPAGES][5] = {
 	{ { UK_SLIDER, "ARM SPEED", ID_ARMSPEED, 0 }, { UK_SLIDER, "ARM REACH", ID_REACH, 0 },
 	  { UK_SLIDER, "STICK BOOST", ID_CSBOOST, 1 }, { UK_SLIDER, "DEADZONE", ID_DEADZONE, 0 },
 	  { UK_SLIDER, "GYRO LOOK", ID_GYRO, 0 } },
+	{ { UK_TOGGLE, "MOVE STYLE", ID_MOVE, 0 }, { UK_SLIDER, "LOOK SPEED", ID_LOOKSPD, 0 },
+	  { UK_TOGGLE, "LOOK Y AXIS", ID_INVY, 0 }, { UK_TOGGLE, "D-PAD TURN", ID_DPAD, 0 }, { UK_NONE, "", 0, 0 } },
 	{ { UK_TOGGLE, "CONTROLS", ID_SCHEME, 0 }, { UK_TOGGLE, "ARM MODE", ID_AUTORESET, 1 },
-	  { UK_TOGGLE, "STICKS", ID_SWAP, 0 }, { UK_TOGGLE, "D-PAD TURN", ID_DPAD, 0 },
-	  { UK_TOGGLE, "CONSOLE", ID_CONSOLE, 0 } },
+	  { UK_TOGGLE, "STICKS", ID_SWAP, 0 }, { UK_TOGGLE, "CONSOLE", ID_CONSOLE, 0 }, { UK_NONE, "", 0, 0 } },
 	{ { UK_TOGGLE, "FIELD OF VIEW", ID_FOV, 0 }, { UK_TOGGLE, "HAND FUR", ID_FUR, 0 },
 	  { UK_BUTTON, "GYRO SETUP", ID_CALIB, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 } },
 	{ { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 } }
 };
-static const char *k_pageNames[UI_NPAGES] = { "ARMS", "INPUT", "VIEW", "HELP" };
+static const char *k_pageNames[UI_NPAGES] = { "ARMS", "MOVE", "CTRL", "VIEW", "HELP" };
 static const char *k_schemeNames[NUM_SCHEMES] = { "DUAL-STICK", "PAD+TOUCH", "ALT-TOUCH" };
 
 static int  g_page = 0;
@@ -4151,7 +4195,7 @@ static int ui_visible_items(int page, const UiItem *out[5])
 /* next control scheme; an old 3DS has no C-Stick, so DUAL-STICK is skipped there */
 static int next_scheme(void)
 {
-	int s = eff_scheme();
+	int s = base_scheme();
 	do { s = (s + 1) % NUM_SCHEMES; } while (g_o3ds && s == SCHEME_DUAL);
 	return s;
 }
@@ -4162,14 +4206,16 @@ static void ui_adjust(int id, int dir)
 	if (id == ID_SCHEME) { g_set.scheme = next_scheme(); mark_dirty(); g_menuOpen = true; return; }
 	int *p = setting_slot(id);
 	int mx = k_setMax[id], old = *p;
-	if (id <= ID_GYRO) *p = clampi(*p + dir, 0, mx);                  /* sliders clamp */
+	if (id <= ID_GYRO || id == ID_LOOKSPD) *p = clampi(*p + dir, 0, mx);   /* sliders clamp */
 	else               *p = (*p + dir + (mx + 1)) % (mx + 1);         /* toggles cycle */
 	if (*p != old) mark_dirty();
 	if (id == ID_CONSOLE) { apply_console_mode(); g_menuOpen = true; }   /* keep the menu up */
+	if (id == ID_MOVE) g_menuOpen = true;
 }
 
 static void cycle_scheme(void)      /* hold-X shortcut */
 {
+	if (walk_style()) { set_msg("CONTROLS: ARM PUSH ONLY", 90); return; }
 	g_set.scheme = next_scheme();
 	mark_dirty();
 }
@@ -4177,12 +4223,12 @@ static void cycle_scheme(void)      /* hold-X shortcut */
 static void ui_value(int id, char *out, size_t n)
 {
 	switch (id) {
-	case ID_ARMSPEED: snprintf(out, n, "%.2fx", st_armSpeed()); break;
-	case ID_REACH:    snprintf(out, n, "%.1fx", st_reach()); break;
+	case ID_ARMSPEED: if (g_online) snprintf(out, n, "FIXED"); else snprintf(out, n, "%.2fx", st_armSpeed()); break;
+	case ID_REACH:    if (g_online) snprintf(out, n, "FIXED"); else snprintf(out, n, "%.1fx", st_reach()); break;
 	case ID_CSBOOST:  snprintf(out, n, "%.2fx", st_csBoost()); break;
 	case ID_DEADZONE: snprintf(out, n, "%.2f", st_deadzone()); break;
 	case ID_GYRO:     if (g_set.gyro == 0) snprintf(out, n, "OFF"); else snprintf(out, n, "%.2fx", st_gyro()); break;
-	case ID_SCHEME:   snprintf(out, n, "%s", k_schemeNames[eff_scheme()]); break;
+	case ID_SCHEME:   snprintf(out, n, "%s", walk_style() ? "WALK MODE" : k_schemeNames[base_scheme()]); break;
 	case ID_AUTORESET: snprintf(out, n, "%s", eff_autoReset() ? "AUTO RESET" : "MANUAL"); break;
 	case ID_SWAP:     snprintf(out, n, "%s", g_set.stickSwap ? "SWAPPED" : "NORMAL"); break;
 	case ID_DPAD:     snprintf(out, n, "%s", g_set.dpadMode == DPAD_SMOOTH ? "SMOOTH" : (g_set.dpadMode == DPAD_SNAP45 ? "SNAP 45" : "SNAP 90")); break;
@@ -4190,6 +4236,9 @@ static void ui_value(int id, char *out, size_t n)
 	case ID_FUR:      snprintf(out, n, "%s", k_furNames[g_set.furSkin]); break;
 	case ID_CONSOLE:  snprintf(out, n, "%s", g_set.console == CONSOLE_AUTO ? (g_hwOld ? "AUTO: OLD" : "AUTO: NEW")
 	                                       : (g_set.console == CONSOLE_OLD ? "OLD 3DS" : "NEW 3DS")); break;
+	case ID_MOVE:     snprintf(out, n, "%s", g_set.moveStyle == MOVE_ARMS ? "ARM PUSH" : (g_set.moveStyle == MOVE_STICKS ? "STICK WALK" : "D-PAD WALK")); break;
+	case ID_LOOKSPD:  snprintf(out, n, "%d", (int)(st_lookdps() + 0.5f)); break;
+	case ID_INVY:     snprintf(out, n, "%s", g_set.invertY ? "INVERTED" : "NORMAL"); break;
 	default:          snprintf(out, n, "TAP TO START"); break;
 	}
 }
@@ -4260,8 +4309,8 @@ static void ui_build(void)
 		for (int i = 0; i < UI_NPAGES; i++) {
 			float x = 6.0f + (float)(i * UI_TAB_STEP);
 			bool sel = (i == g_page);
-			vb_rect(b, x, UI_TAB_Y, 73, UI_TAB_H, sel ? C_YELLOW : C_PANEL);
-			vb_text_c(b, x + 36.5f, UI_TAB_Y + 5, 2, k_pageNames[i], sel ? (Col){ 0.05f, 0.04f, 0.02f, 1.0f } : C_GREY, false);
+			vb_rect(b, x, UI_TAB_Y, 58, UI_TAB_H, sel ? C_YELLOW : C_PANEL);
+			vb_text_c(b, x + 29.0f, UI_TAB_Y + 5, 2, k_pageNames[i], sel ? (Col){ 0.05f, 0.04f, 0.02f, 1.0f } : C_GREY, false);
 		}
 		/* rows */
 		const UiItem *vis[5];
@@ -4293,7 +4342,7 @@ static void ui_build(void)
 				}
 			}
 		}
-		if (g_page == 3) {                                   /* help page */
+		if (g_page == 4) {                                   /* help page */
 			static const char *k_helpNew[] = {
 				"GYRO + D-PAD ........ LOOK",
 				"L/ZL  R/ZR .......... HAND UP/DOWN",
@@ -4320,7 +4369,20 @@ static void ui_build(void)
 				"ARMS APART TO RIP THEM. HOLDING IS SAFE.",
 				"SWING YOUR ARMS, LET GO = THROW THEM!"
 			};
-			const char **k_help = g_o3ds ? k_helpOld : k_helpNew;
+			static const char *k_helpWalk[] = {
+				"WALKING: SAME SPEED IN EVERY STYLE",
+				"MOVE: STICK OR D-PAD (SEE THE MOVE TAB)",
+				"LOOK: GYRO + C-STICK (D-PAD TOO IN STICK WALK)",
+				"R / ZR / A ......... GRAB (REACH AND HOLD)",
+				"L / ZL ............. PULL ARMS APART",
+				"B RESPAWN   START PAUSE MENU",
+				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
+				"MONSTER: HOLD R TO GRAB A RUNNER.",
+				"WHILE HOLDING, ALSO HOLD L TO RIP THEM.",
+				"TURN FAST, THEN LET GO = THROW THEM!",
+				"WALKING CANNOT HANG ON WALLS OR FLY"
+			};
+			const char **k_help = walk_style() ? k_helpWalk : (g_o3ds ? k_helpOld : k_helpNew);
 			for (int i = 0; i < 11; i++) vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, k_help[i], i >= 7 ? C_YELLOW : C_CREAM);
 		}
 	} else {
@@ -4344,7 +4406,7 @@ static void ui_build(void)
 	}
 
 	/* footer */
-	vb_text(b, 6, 224, 1, g_o3ds ? "OLD 3DS  HOLD X: CONTROLS  SELECT: RECENTER" : "HOLD X: CONTROLS  Y: ARM MODE  SELECT: RECENTER", C_GREY);
+	vb_text(b, 6, 224, 1, walk_style() ? "WALKING  SELECT: RECENTER  B: RESPAWN" : (g_o3ds ? "OLD 3DS  HOLD X: CONTROLS  SELECT: RECENTER" : "HOLD X: CONTROLS  Y: ARM MODE  SELECT: RECENTER"), C_GREY);
 	vb_text(b, 6, 232, 1, g_calMsg[0] ? g_calMsg : g_saveStatus, g_calMsg[0] ? C_YELLOW : C_GREY);
 	vb_flush(b, g_uiStart);
 }
@@ -4736,6 +4798,8 @@ static float g_xHold = 0.0f;
 static bool  g_xFired = false;
 static float g_selHold = 0.0f;
 static bool  g_selFired = false;
+static float g_stickYaw = 0.0f, g_stickPitch = 0.0f;   /* look from the sticks this frame (radians, applied every 1/60 s step) */
+static float g_walkPhase = 0.0f;                        /* arm swing while walking */
 
 /* radial dead zone + quadratic "boost" curve:  y = x + k*x*(1-x)  (y(1) = 1) */
 static void shape_stick(int dx, int dy, float full, float dead, float boost, float *ox, float *oy)
@@ -4766,6 +4830,8 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	memset(in, 0, sizeof(*in));
 	*dpadYaw = 0.0f;
 	*dpadPitch = 0.0f;
+	g_stickYaw = 0.0f;
+	g_stickPitch = 0.0f;
 
 	if (g_o3ds) {                               /* an old 3DS has no ZL / ZR (and no C-Stick) */
 		held &= ~(u32)(KEY_ZL | KEY_ZR);
@@ -4787,7 +4853,9 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 
 	if (down & KEY_B) reset_player();
 	if (down & KEY_Y) {                         /* MANUAL <-> AUTO-RESET arms */
-		if (g_o3ds) {
+		if (walk_style()) {
+			set_msg("ARM MODE: ARM PUSH ONLY", 90);
+		} else if (g_o3ds) {
 			set_msg("OLD 3DS: AUTO-RESET ALWAYS ON", 90);
 		} else {
 			g_set.autoReset ^= 1;
@@ -4796,7 +4864,8 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 		}
 	}
 
-	/* D-Pad turning */
+	/* D-Pad turning (not in D-PAD WALK: there the D-Pad walks) */
+	if (g_set.moveStyle != MOVE_DPAD) {
 	if (g_set.dpadMode == DPAD_SMOOTH) {
 		if (held & KEY_DLEFT)  *dpadYaw += DPAD_TURN_DPS * DEG2RAD * DT;
 		if (held & KEY_DRIGHT) *dpadYaw -= DPAD_TURN_DPS * DEG2RAD * DT;
@@ -4809,6 +4878,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	/* D-Pad Up / Down: look up / down */
 	if (held & KEY_DUP)   *dpadPitch += DPAD_PITCH_DPS * DEG2RAD * DT;
 	if (held & KEY_DDOWN) *dpadPitch -= DPAD_PITCH_DPS * DEG2RAD * DT;
+	}
 
 	/* triggers + grips: L+ZL (left) or R+ZR (right) together = that hand grabs */
 	if (g_o3ds) {                               /* old 3DS: the only triggers (L, R) lower that hand */
@@ -4852,6 +4922,74 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	shape_stick(cp.dx, cp.dy, CPAD_FULL, dz * CPAD_FULL, CPAD_BOOST, &padX, &padZ);
 	shape_stick(cs.dx, cs.dy, CSTICK_FULL, dz * CSTICK_FULL, st_csBoost() - 1.0f, &csX, &csZ);
 	int L = g_set.stickSwap ? 1 : 0, R = 1 - L;       /* L = hand driven by the Circle Pad */
+
+	if (walk_style()) {
+		/* ---- WALKING STYLES.  Every one of them ends in the same GameInput: a walk direction (length <= 1) and the same
+		 *      assisted arms, so no style is faster, stronger or more precise than another. ---- */
+		const bool swap = g_set.stickSwap && !g_o3ds;          /* SWAPPED = C-Stick walks, Circle Pad looks (left-handed) */
+		float wpx, wpz, wcx, wcz;                                /* a plain straight response: every stick feels and caps the same */
+		shape_stick(cp.dx, cp.dy, CPAD_FULL, dz * CPAD_FULL, 0.0f, &wpx, &wpz);
+		shape_stick(cs.dx, cs.dy, CSTICK_FULL, dz * CSTICK_FULL, 0.0f, &wcx, &wcz);
+		float mvx = 0.0f, mvz = 0.0f, lkx = 0.0f, lky = 0.0f;
+		if (g_set.moveStyle == MOVE_DPAD) {
+			if (held & KEY_DRIGHT) mvx += 1.0f;
+			if (held & KEY_DLEFT)  mvx -= 1.0f;
+			if (held & KEY_DUP)    mvz += 1.0f;
+			if (held & KEY_DDOWN)  mvz -= 1.0f;
+			lkx = clampf(wpx + wcx, -1.0f, 1.0f);
+			lky = clampf(wpz + wcz, -1.0f, 1.0f);
+		} else if (swap) {
+			mvx = wcx; mvz = wcz; lkx = wpx; lky = wpz;
+		} else {
+			mvx = wpx; mvz = wpz; lkx = wcx; lky = wcz;
+		}
+		float ml = sqrtf(mvx * mvx + mvz * mvz);
+		if (ml > 1.0f) { mvx /= ml; mvz /= ml; ml = 1.0f; }      /* diagonals are no faster */
+		in->walker = true;
+		in->wx = mvx;
+		in->wz = mvz;
+		{                                                        /* stick look: the same top turn rate for everybody */
+			float rate = st_lookdps() * DEG2RAD * DT;
+			g_stickYaw = -lkx * rate;
+			g_stickPitch = (g_set.invertY ? -lky : lky) * rate;
+		}
+
+		/* arms: they rest at your sides and swing a little as you walk.  R / ZR / A reaches out and grabs (the hands follow where
+		 * you look up / down); while you hold somebody, L / ZL pulls your arms apart (that is how you rip them). */
+		const Actor *me = &g_act[0];
+		const bool grab = (held & (KEY_A | KEY_R | KEY_ZR)) != 0;
+		const bool pull = (held & (KEY_L | KEY_ZL)) != 0;
+		const bool holding = me->hand[0].held >= 0 || me->hand[1].held >= 0;
+		g_walkPhase += ml * 4.0f * DT;
+		if (g_walkPhase > 2.0f * PI_F) g_walkPhase -= 2.0f * PI_F;
+		in->useY = true;
+		in->ydir[0] = in->ydir[1] = 0;
+		in->grabH[0] = in->grabH[1] = false;
+		for (int h = 0; h < 2; h++) {
+			float side = (h == 0) ? -1.0f : 1.0f;
+			float sw = sinf(g_walkPhase + (h ? PI_F : 0.0f)) * 0.30f * ml;
+			in->sx[h] = side * 0.22f;
+			in->sz[h] = 0.10f + sw;
+			in->yset[h] = -0.05f;
+		}
+		if (grab) {
+			float ry = clampf(sinf(me->pitch) * 1.2f, -0.8f, 0.9f);
+			for (int h = 0; h < 2; h++) {
+				in->sx[h] = (h == 0 ? -0.20f : 0.20f);
+				in->sz[h] = 1.0f;
+				in->yset[h] = ry;
+			}
+		}
+		if (pull && holding) {
+			for (int h = 0; h < 2; h++) {
+				in->sx[h] = (h == 0 ? -1.0f : 1.0f);
+				in->sz[h] = 0.30f;
+				in->yset[h] = 0.20f;
+			}
+		}
+		in->grabA = grab;
+		return;
+	}
 
 	switch (eff_scheme()) {
 	case SCHEME_DUAL:
@@ -5485,13 +5623,15 @@ int main(int argc, char **argv)
 					memset(&in, 0, sizeof(in));
 					dyaw = 0.0f;
 					dpitch = 0.0f;
+					g_stickYaw = 0.0f;
+					g_stickPitch = 0.0f;
 				} else {
 					read_input(&in, &dpadYaw, &dpadPitch, down, held);
 				}
 				if (g_online) net_pump();              /* what the server told us since last frame */
 				if (!g_paused || g_online)             /* offline the whole world stops; online it has to keep going */
 					for (int st = 0; st < steps; st++) /* snap-turns only happen once, smooth turning every step */
-						update_game(&in, dyaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch);
+						update_game(&in, dyaw + g_stickYaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch + g_stickPitch);
 				if (g_online) { net_frame(clampf(realDt, 0.0f, 0.1f)); online_watch(); }
 			}
 		} else if (g_infoOpen) {
