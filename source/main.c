@@ -27,14 +27,14 @@
  *  CONTROLS
  *    Gyro ................ look.   SELECT = recenter,  hold SELECT 1.5 s = calibrate gyro
  *    D-Pad Left/Right .... turn            D-Pad Up/Down .... look up / down
- *    Hold X (0.5 s) ...... cycle control scheme        Y = toggle AUTO-RESET arms
+ *    X ................... JUMP (while standing on something)   Y = toggle AUTO-RESET arms
  *    Scheme 1 DUAL-STICK  : Circle Pad = left hand X/Z, C-Stick = right hand X/Z
  *    Scheme 2 PAD+TOUCH   : Circle Pad = left hand, touch screen = right hand
  *    Scheme 3 ALT-TOUCH   : touch LEFT half = left hand, RIGHT half = right hand
  *    L / ZL = left hand up / down     R / ZR = right hand up / down
  *    L + ZL together ..... left hand GRABS  (R + ZR together = right hand grabs)
  *    A (hold) ............ both hands grab.  Grab = hang on a surface, or (monster) hold a runner
- *    B ................... respawn      START ... pause menu
+ *    B ................... respawn (OFFLINE only)      START ... pause menu
  *    Touch screen ........ settings menu (in touch schemes tap SETTINGS / CLOSE)
  *
  *  MOVEMENT STYLES   (menu > MOVE tab)
@@ -42,7 +42,7 @@
  *    STICK WALK : Circle Pad walks, C-Stick looks (SWAPPED sticks = left-handed).  Gyro + D-Pad also look.
  *    D-PAD WALK : D-Pad walks, C-Stick / Circle Pad looks.
  *    FAIRNESS   : every walking style is the SAME body the bots use: same top speed (runner / monster), same
- *                 look-speed cap, no jumping, no climbing, no flying, little air control, and the same arm
+ *                 look-speed cap, the same X jump for all, no climbing, no flying, little air control, and the same arm
  *                 reach / arm speed.  R / ZR / A = grab, L / ZL = pull the held person apart.
  *                 ONLINE: arm reach and arm speed are fixed to 1.0x for everybody.
  *
@@ -156,7 +156,8 @@ extern const u32 vshader_shbin_size;
 #define Y_RATE             8.0f     /* shoulder-trigger rate (axis units/s)  */
 #define READY_Y            0.15f    /* AUTO-RESET: "ready" hand height       */
 #define MAX_BODY_SPEED     14.0f    /* hard speed cap                        */
-#define PUSH_MAX_SPEED     4.8f     /* most speed ONE arm push can give you (m/s, soft cap).
+#define PUSH_GAIN          1.35f    /* arm push power: 1.0 = old strength, higher = each swing launches you faster */
+#define PUSH_MAX_SPEED     6.5f     /* most speed ONE arm push can give you (m/s, soft cap).
                                        lower = calmer movement, higher = more launchy.   */
 #define PUSH_TOLERANCE     0.15f    /* hand counts as pushing if v.n <= this */
 #define LAUNCH_SMOOTH      0.5f     /* take-off velocity smoothing (0..1)    */
@@ -169,6 +170,9 @@ extern const u32 vshader_shbin_size;
 #define BOT_ACCEL_T        0.10f    /* bots: time (s) to reach their walking speed */
 #define WALK_RUN_SPEED     3.5f     /* top walking speed of a runner (bots AND every walking style) */
 #define WALK_MONSTER_SPEED 3.9f     /* top walking speed of the monster                             */
+
+#define JUMP_SPEED         4.6f     /* X jump: take-off speed in m/s (about 1 m high). The same for everybody. */
+#define JUMP_LOCK_T        0.15f    /* after a jump the hands can not cancel it for this long (s) */
 
 #define GYRO_RAW_PER_DPS   14.375f
 #define GYRO_DEADZONE_DPS  1.0f
@@ -2249,6 +2253,7 @@ typedef struct {
 	int   ydir[2];      /* per hand: +1 raise, -1 lower, 0 neutral        */
 	float yset[2];      /* bots: absolute vertical target (when useY)     */
 	bool  useY;
+	bool  jump;         /* X was pressed: jump (only works while standing on something) */
 	bool  grabA;        /* both hands grab                                 */
 	bool  grabH[2];     /* that hand grabs                                 */
 	bool  kin;          /* bots: body walks at (mx,mz) instead of pushing off hands */
@@ -2274,7 +2279,7 @@ typedef struct {
 	float heldFor;                /* seconds I have been held                    */
 	float fly;                    /* >0: I was thrown and fly like a ball (seconds left) */
 	/* bot brain */
-	float stun, think, phase, holdT, stuckT, goalAge, nudge, cool;
+	float stun, think, phase, holdT, stuckT, goalAge, nudge, cool, jumpT;
 	int   stuckN, sightT, lastGoal;
 	bool  sees, selfPick;
 	V3    stuckPos;
@@ -2686,6 +2691,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	}
 	const GameInput *in = &gin;
 	if (a->stun > 0.0f) a->stun -= dt;
+	if (a->jumpT > 0.0f) a->jumpT -= dt;
 	if (a->holder < 0 && a->stretch != 1.0f) a->stretch += (1.0f - a->stretch) * 0.25f;   /* a body springs back once it is let go */
 	if (a->fly > 0.0f) {                                    /* thrown: flight timer */
 		a->fly -= dt;
@@ -2824,6 +2830,13 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 		hd->engaged = hd->pushing || hd->grabbed;
 	}
 
+	/* X = JUMP: only from a floor-like surface, never while held, thrown or stunned */
+	if (in->jump && a->ground && a->holder < 0 && a->fly <= 0.0f && a->stun <= 0.0f && a->jumpT <= 0.0f) {
+		a->vel.y = JUMP_SPEED;
+		a->jumpT = JUMP_LOCK_T;
+		a->ground = false;
+	}
+
 	if (a->holder >= 0) {                                   /* being held: the holder moves us */
 		a->vel = v3(0, 0, 0);
 		for (int h = 0; h < 2; h++) a->hand[h].launch = v3(0, 0, 0);
@@ -2849,13 +2862,14 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 		 *    the exact inverse of its own velocity.  One wall contact is a little sticky. */
 		V3 v = a->vel;
 		v.y -= GRAVITY * dt;
+		const float jumpY = v.y;                 /* a fresh jump keeps its upward speed even if a hand touches the floor */
 		int nEng = 0, nPush = 0;
 		bool support = false;
 		V3 acc = v3(0, 0, 0), nrm[2];
 		for (int h = 0; h < 2; h++) {
 			Hand *hd = &a->hand[h];
 			if (!hd->engaged) continue;
-			V3 inv = v3soft(v3mul(hd->vrel, -1.0f), PUSH_MAX_SPEED);   /* a swing is soft-capped */
+			V3 inv = v3soft(v3mul(hd->vrel, -PUSH_GAIN), PUSH_MAX_SPEED);   /* a swing is soft-capped */
 			acc = v3add(acc, inv);
 			nEng++;
 			V3 linv = inv;                                   /* take-off speed: walls give little push-off */
@@ -2877,7 +2891,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 				for (int h = 0; h < 2; h++) {
 					Hand *hd = &a->hand[h];
 					if (!hd->engaged) continue;
-					V3 inv = v3soft(v3mul(hd->vrel, -1.0f), PUSH_MAX_SPEED), n = hd->n;
+					V3 inv = v3soft(v3mul(hd->vrel, -PUSH_GAIN), PUSH_MAX_SPEED), n = hd->n;
 					float vnI = v3dot(inv, n), vnF = v3dot(v, n);
 					v = v3add(v, v3mul(n, (vnI * WALL_BOUNCE - vnF) * WALL_DRAG));      /* soft push-off */
 					V3 vt = v3sub(v, v3mul(n, v3dot(v, n)));
@@ -2904,6 +2918,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 		}
 		for (int h = 0; h < 2; h++)
 			if (!a->hand[h].engaged) a->hand[h].launch = v3(0, 0, 0);
+		if (a->jumpT > 0.0f) v.y = fmaxf(v.y, jumpY);
 		a->vel = v3clamp(v, MAX_BODY_SPEED);
 
 		/* 6) Integrate the body, keep it within arm's length of anchored hands,
@@ -3770,8 +3785,9 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 	if (g_msgTimer > 0) g_msgTimer--;
 }
 
-static void reset_player(void)       /* B button */
+static void reset_player(void)       /* B button (offline only: online it would let people teleport) */
 {
+	if (g_online) return;
 	Actor *a = &g_act[0];
 	if (!a->alive || a->holder >= 0) return;
 	for (int h = 0; h < 2; h++) release_hand(a, h);          /* never leave somebody stuck in a hand that is gone */
@@ -4213,13 +4229,6 @@ static void ui_adjust(int id, int dir)
 	if (id == ID_MOVE) g_menuOpen = true;
 }
 
-static void cycle_scheme(void)      /* hold-X shortcut */
-{
-	if (walk_style()) { set_msg("CONTROLS: ARM PUSH ONLY", 90); return; }
-	g_set.scheme = next_scheme();
-	mark_dirty();
-}
-
 static void ui_value(int id, char *out, size_t n)
 {
 	switch (id) {
@@ -4350,7 +4359,7 @@ static void ui_build(void)
 				"A ................... BOTH HANDS GRAB",
 				"B RESPAWN   START PAUSE MENU",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
-				"HOLD X: CONTROLS   Y: ARM MODE",
+				"X: JUMP   Y: ARM MODE",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
 				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
 				"ARMS APART TO RIP THEM. HOLDING IS SAFE.",
@@ -4363,7 +4372,7 @@ static void ui_build(void)
 				"A ................... BOTH HANDS GRAB",
 				"B RESPAWN   START PAUSE MENU",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
-				"HOLD X: CONTROLS   MENU: SETTINGS",
+				"X: JUMP   MENU: SETTINGS",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
 				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
 				"ARMS APART TO RIP THEM. HOLDING IS SAFE.",
@@ -4380,10 +4389,14 @@ static void ui_build(void)
 				"MONSTER: HOLD R TO GRAB A RUNNER.",
 				"WHILE HOLDING, ALSO HOLD L TO RIP THEM.",
 				"TURN FAST, THEN LET GO = THROW THEM!",
-				"WALKING CANNOT HANG ON WALLS OR FLY"
+				"X = JUMP. NO WALL HANGING, NO FLYING"
 			};
 			const char **k_help = walk_style() ? k_helpWalk : (g_o3ds ? k_helpOld : k_helpNew);
-			for (int i = 0; i < 11; i++) vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, k_help[i], i >= 7 ? C_YELLOW : C_CREAM);
+			for (int i = 0; i < 11; i++) {
+				const char *line = k_help[i];
+				if (g_online && strncmp(line, "B RESPAWN", 9) == 0) line = "START PAUSE MENU   (NO RESPAWN ONLINE)";
+				vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, line, i >= 7 ? C_YELLOW : C_CREAM);
+			}
 		}
 	} else {
 		/* touch pad */
@@ -4406,7 +4419,7 @@ static void ui_build(void)
 	}
 
 	/* footer */
-	vb_text(b, 6, 224, 1, walk_style() ? "WALKING  SELECT: RECENTER  B: RESPAWN" : (g_o3ds ? "OLD 3DS  HOLD X: CONTROLS  SELECT: RECENTER" : "HOLD X: CONTROLS  Y: ARM MODE  SELECT: RECENTER"), C_GREY);
+	vb_text(b, 6, 224, 1, walk_style() ? (g_online ? "WALKING  SELECT: RECENTER" : "WALKING  SELECT: RECENTER  B: RESPAWN") : (g_o3ds ? "OLD 3DS  X: JUMP  SELECT: RECENTER" : "X: JUMP  Y: ARM MODE  SELECT: RECENTER"), C_GREY);
 	vb_text(b, 6, 232, 1, g_calMsg[0] ? g_calMsg : g_saveStatus, g_calMsg[0] ? C_YELLOW : C_GREY);
 	vb_flush(b, g_uiStart);
 }
@@ -4794,8 +4807,6 @@ static void pause_ui_build(void)
 /* ---------------------------------------------------------------------------
  *  Input
  * ------------------------------------------------------------------------- */
-static float g_xHold = 0.0f;
-static bool  g_xFired = false;
 static float g_selHold = 0.0f;
 static bool  g_selFired = false;
 static float g_stickYaw = 0.0f, g_stickPitch = 0.0f;   /* look from the sticks this frame (radians, applied every 1/60 s step) */
@@ -4838,11 +4849,8 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 		down &= ~(u32)(KEY_ZL | KEY_ZR);
 	}
 
-	/* hold X (0.5 s): next control scheme */
-	if (held & KEY_X) {
-		g_xHold += DT;
-		if (g_xHold >= 0.5f && !g_xFired) { cycle_scheme(); g_xFired = true; }
-	} else { g_xHold = 0.0f; g_xFired = false; }
+	/* X = jump (the control scheme is changed in the menu: CTRL tab) */
+	in->jump = (down & KEY_X) != 0;
 
 	/* SELECT: tap = recenter, hold 1.5 s = calibrate gyro */
 	if (down & KEY_SELECT) { g_act[0].yaw = 0.0f; g_act[0].pitch = 0.0f; }
