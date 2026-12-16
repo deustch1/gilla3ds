@@ -24,6 +24,14 @@
  *    Type your server name once in the game (ONLINE > SET SERVER NAME) or in DEFAULT_SERVER_HOST below.
  *    Does its own TLS with the mbedtls library (devkitPro package 3ds-mbedtls; see the Makefile and build.yml).
  *
+ *  THE HANGOUT  (this is where ONLINE starts: the game connects by itself at start-up)
+ *    A brick room with a lounge (couches + table), a shop counter, platforms to climb on and a PORTAL.  It is only a place
+ *    to hang out: nothing in there is a game mode.  Everybody online is in the same room and sees and hears everybody else.
+ *    Walk into the MONSTER TAG portal to join the queue (walk in again to leave it).  When 2 or more people are queued a
+ *    short countdown starts and the round begins in the backrooms for the queued players only; everybody else stays in
+ *    the hangout.  When the round is over everybody is back in the hangout.  If the connection fails, the old ONLINE /
+ *    OFFLINE menu is shown (OFFLINE = the game against 5 bots, no hangout).
+ *
  *  VOICE CHAT  (online only, like Gorilla Tag: just talk)
  *    The microphone is open all the time (nothing is sent while you are quiet).  Tap the green MIC button in the
  *    top bar of the bottom screen (or MUTE MIC in the pause menu) to mute / unmute.  Voices are positional: people
@@ -1267,6 +1275,7 @@ enum {
 	T_FUR0,                      /* 6 fur skins   */
 	T_FACE = T_FUR0 + 6,         /* painted face (transparent around it)   */
 	T_FACE_M,                    /* the monster's face                     */
+	T_WOOD, T_BRICK, T_COUCH, T_RUG,   /* the hangout */
 	NUM_TEX
 };
 
@@ -1346,6 +1355,55 @@ static void gen_ceiling(void)        /* ceiling tiles, every other tile has a li
 			if (tx < 1 || ty < 1) { r = 150; g = 148; b = 136; }
 			else if ((((x / 32) + (y / 32)) & 1) == 0 && tx >= 6 && tx < 26 && ty >= 8 && ty < 24) { r = 255; g = 255; b = 246; }
 			g_lin[y * 64 + x] = rgba(r, g, b);
+		}
+}
+
+static void gen_wood(void)           /* hangout: wooden planks */
+{
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			int plank = y / 16, n = noise_i(5);
+			int r = 158 + (plank & 1) * 12, g = 108 + (plank & 1) * 8, b = 64 + (plank & 1) * 4;
+			if ((y % 16) == 0) { r -= 52; g -= 40; b -= 26; }
+			else if (((x * 3 + plank * 19) % 29) < 2) { r -= 18; g -= 15; b -= 10; }
+			if (x == ((plank * 23) % 64)) { r -= 40; g -= 32; b -= 22; }
+			g_lin[y * 64 + x] = rgba(r + n, g + n, b + n);
+		}
+}
+
+static void gen_brick(void)          /* hangout: red brick walls */
+{
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			int row = y / 8, off = (row & 1) * 8;
+			int xx = (x + off) % 64, bx = xx % 16, id = (xx / 16 + row * 5) & 3;
+			int n = noise_i(6), r, g, b;
+			if ((y % 8) == 0 || bx == 0) { r = 196; g = 188; b = 172; }
+			else { r = 150 + id * 8; g = 70 + id * 4; b = 52 + id * 3; }
+			g_lin[y * 64 + x] = rgba(r + n, g + n, b + n);
+		}
+}
+
+static void gen_couch(void)          /* hangout: red fabric */
+{
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			int n = noise_i(5), r = 150, g = 34, b = 44;
+			if (((x / 2) + (y / 2)) & 1) { r -= 10; g -= 4; b -= 4; }
+			if ((x % 32) == 0 || (y % 32) == 0) { r -= 46; g -= 14; b -= 16; }
+			g_lin[y * 64 + x] = rgba(r + n, g + n / 2, b + n / 2);
+		}
+}
+
+static void gen_rug(void)            /* hangout: blue and cream square rings */
+{
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			int dx = abs(x - 32), dy = abs(y - 32), d = dx > dy ? dx : dy;
+			int n = noise_i(4), r = 70, g = 84, b = 150;
+			if ((d / 8) & 1) { r = 196; g = 176; b = 120; }
+			if (d >= 28) { r = 40; g = 46; b = 96; }
+			g_lin[y * 64 + x] = rgba(r + n, g + n, b + n);
 		}
 }
 
@@ -1592,6 +1650,10 @@ static bool build_textures(void)
 	for (int i = 0; i < 6; i++) { gen_fur(i); ok &= upload_texture(T_FUR0 + i, 32, 32, false); }
 	gen_face(false);  ok &= upload_texture(T_FACE, 64, 64, true);
 	gen_face(true);   ok &= upload_texture(T_FACE_M, 64, 64, true);
+	gen_wood();       ok &= upload_texture(T_WOOD, 64, 64, false);
+	gen_brick();      ok &= upload_texture(T_BRICK, 64, 64, false);
+	gen_couch();      ok &= upload_texture(T_COUCH, 64, 64, false);
+	gen_rug();        ok &= upload_texture(T_RUG, 64, 64, false);
 	return ok;
 }
 
@@ -1681,11 +1743,27 @@ typedef struct {
 	int   tex, tTop, tBot;   /* side / top / bottom texture (-1 = side texture) */
 	float tile;       /* metres per texture repeat                */
 	float br;         /* bounding-sphere radius (quick reject)    */
+	int   zone;       /* 0 = backrooms, 1 = hangout               */
 } Solid;
 
-#define MAX_SOLIDS 200
+#define MAX_SOLIDS 320
 static Solid g_solids[MAX_SOLIDS];
 static int   g_nSolids;
+
+static int g_buildZone = 0;
+
+/* words painted on a wall (the hangout signs) */
+typedef struct { char text[16]; V3 c, right; float h, r, g, b; int zone; } SignDef;
+#define MAX_SIGNS 8
+static SignDef g_signs[MAX_SIGNS];
+static int g_nSigns = 0;
+static void add_sign(const char *text, V3 c, V3 right, float h, float r, float g, float b)
+{
+	if (g_nSigns >= MAX_SIGNS) return;
+	SignDef *s = &g_signs[g_nSigns++];
+	snprintf(s->text, sizeof(s->text), "%s", text);
+	s->c = c; s->right = right; s->h = h; s->r = r; s->g = g; s->b = b; s->zone = g_buildZone;
+}
 
 static void add_solid(int tex, int tTop, int tBot, float cx, float cy, float cz,
                       float hx, float hy, float hz, float angle, float tile)
@@ -1699,6 +1777,7 @@ static void add_solid(int tex, int tTop, int tBot, float cx, float cy, float cz,
 	s->tex = tex; s->tTop = tTop; s->tBot = tBot;
 	s->tile = tile;
 	s->br = sqrtf(hx * hx + hy * hy + hz * hz);
+	s->zone = g_buildZone;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1709,16 +1788,19 @@ static void add_solid(int tex, int tTop, int tBot, float cx, float cy, float cz,
  * ------------------------------------------------------------------------- */
 #define GRID_PAD   0.8f
 #define GRID_POOL  12000
-static short g_gridPool[GRID_POOL];
-static short g_gridStart[MAP_H][MAP_W], g_gridCnt[MAP_H][MAP_W];
-static short g_allSolids[MAX_SOLIDS];
-static bool  g_gridOK = false;
+static short g_gridPool[2][GRID_POOL];
+static short g_gridStart[2][MAP_H][MAP_W], g_gridCnt[2][MAP_H][MAP_W];
+static short g_allSolids[2][MAX_SOLIDS];
+static int   g_nZoneSolids[2];
+static bool  g_gridOK[2] = { false, false };
+static int   g_zone = 0;            /* the place you are in right now: 0 = backrooms (the game), 1 = hangout */
 
-static void build_grid(void)
+static void build_grid(int zn)
 {
-	int total = 0;
-	g_gridOK = true;
-	for (int i = 0; i < MAX_SOLIDS; i++) g_allSolids[i] = (short)i;
+	int total = 0, nz = 0;
+	g_gridOK[zn] = true;
+	for (int i = 0; i < g_nSolids; i++) if (g_solids[i].zone == zn) g_allSolids[zn][nz++] = (short)i;
+	g_nZoneSolids[zn] = nz;
 	for (int cz = 0; cz < MAP_H; cz++)
 		for (int cx = 0; cx < MAP_W; cx++) {
 			/* the outermost cells reach out to infinity, so a ball outside the map is still covered */
@@ -1726,30 +1808,32 @@ static void build_grid(void)
 			float x1 = (cx == MAP_W - 1) ? 1e9f : ((float)cx + 1.0f - (float)MAP_W * 0.5f) * CELL;
 			float z0 = (cz == 0) ? -1e9f : ((float)cz - (float)MAP_H * 0.5f) * CELL;
 			float z1 = (cz == MAP_H - 1) ? 1e9f : ((float)cz + 1.0f - (float)MAP_H * 0.5f) * CELL;
-			g_gridStart[cz][cx] = (short)total;
+			g_gridStart[zn][cz][cx] = (short)total;
 			int n = 0;
 			for (int i = 0; i < g_nSolids; i++) {
 				const Solid *so = &g_solids[i];
+				if (so->zone != zn) continue;
 				float ex = so->h.x;                                              /* footprint of the (tilted) box */
 				float ez = fabsf(so->sn) * so->h.y + fabsf(so->cs) * so->h.z;
 				if (so->c.x + ex + GRID_PAD < x0 || so->c.x - ex - GRID_PAD > x1) continue;
 				if (so->c.z + ez + GRID_PAD < z0 || so->c.z - ez - GRID_PAD > z1) continue;
-				if (total >= GRID_POOL) { g_gridOK = false; return; }           /* never happens; falls back to testing everything */
-				g_gridPool[total++] = (short)i;
+				if (total >= GRID_POOL) { g_gridOK[zn] = false; return; }       /* never happens; falls back to testing everything */
+				g_gridPool[zn][total++] = (short)i;
 				n++;
 			}
-			g_gridCnt[cz][cx] = (short)n;
+			g_gridCnt[zn][cz][cx] = (short)n;
 		}
 }
 
-/* the solids worth testing for a ball centred at p */
+/* the solids worth testing for a ball centred at p (in the place you are in) */
 static inline int grid_list(V3 p, const short **out)
 {
-	if (!g_gridOK) { *out = g_allSolids; return g_nSolids; }
+	const int z = g_zone;
+	if (!g_gridOK[z]) { *out = g_allSolids[z]; return g_nZoneSolids[z]; }
 	int cx = clampi((int)floorf(p.x / CELL + (float)MAP_W * 0.5f), 0, MAP_W - 1);
 	int cz = clampi((int)floorf(p.z / CELL + (float)MAP_H * 0.5f), 0, MAP_H - 1);
-	*out = &g_gridPool[g_gridStart[cz][cx]];
-	return g_gridCnt[cz][cx];
+	*out = &g_gridPool[z][g_gridStart[z][cz][cx]];
+	return g_gridCnt[z][cz][cx];
 }
 
 /* greedy rectangle merge of a cell mask -> few big boxes */
@@ -1782,10 +1866,87 @@ static void merge_rects(bool m[MAP_H][MAP_W], int L, int kind)
 		}
 }
 
+/* ---------------------------------------------------------------------------
+ *  THE HANGOUT.  A separate place (zone 1) that shares the world coordinates with the backrooms but is never
+ *  loaded together with them: a brick room 24 x 24 m with a lounge (two couches, a table), a shop counter, a few
+ *  platforms to climb on and a PORTAL to the monster game.  It is only a place to hang out: there are no rounds in here.
+ * ------------------------------------------------------------------------- */
+#define LOBBY_R         12.0f
+#define LOBBY_H         6.0f
+#define PORTAL_X        5.5f
+#define PORTAL_Z        (-10.4f)
+#define PORTAL_RADIUS   1.7f
+
+static V3 lobby_spawn(int id)
+{
+	return v3(-3.0f + 1.2f * (float)(((id % 6) + 6) % 6), 0.9f, 7.0f);
+}
+
+static void build_lobby(void)
+{
+	const float R = LOBBY_R, H = LOBBY_H;
+	add_solid(T_CONC, T_WOOD, T_CONC, 0, -0.5f, 0, R + 1.0f, 0.5f, R + 1.0f, 0, 3.0f);                  /* wooden floor */
+	add_solid(T_CEIL, T_CEIL, T_CEIL, 0, H + 0.25f, 0, R + 1.0f, 0.25f, R + 1.0f, 0, 2.0f);              /* ceiling */
+	add_solid(T_BRICK, T_CEIL, T_CEIL, 0, H * 0.5f, -R - 0.5f, R + 1.0f, H * 0.5f, 0.5f, 0, 3.0f);       /* four brick walls */
+	add_solid(T_BRICK, T_CEIL, T_CEIL, 0, H * 0.5f,  R + 0.5f, R + 1.0f, H * 0.5f, 0.5f, 0, 3.0f);
+	add_solid(T_BRICK, T_CEIL, T_CEIL, -R - 0.5f, H * 0.5f, 0, 0.5f, H * 0.5f, R + 1.0f, 0, 3.0f);
+	add_solid(T_BRICK, T_CEIL, T_CEIL,  R + 0.5f, H * 0.5f, 0, 0.5f, H * 0.5f, R + 1.0f, 0, 3.0f);
+	add_solid(T_RUG, T_RUG, T_RUG, 0, 0.02f, 1.0f, 4.0f, 0.02f, 3.5f, 0, 2.0f);                          /* big rug in the middle */
+
+	/* lounge: two couches facing each other over a table, a sign above, two beanbags */
+	add_solid(T_COUCH, -1, -1, -6.0f, 0.25f, -10.9f, 1.6f, 0.25f, 0.6f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -6.0f, 0.75f, -11.7f, 2.0f, 0.50f, 0.2f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -7.8f, 0.40f, -10.9f, 0.2f, 0.40f, 0.6f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -4.2f, 0.40f, -10.9f, 0.2f, 0.40f, 0.6f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -6.0f, 0.25f, -6.4f, 1.6f, 0.25f, 0.6f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -6.0f, 0.75f, -5.3f, 2.0f, 0.50f, 0.2f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -7.8f, 0.40f, -6.4f, 0.2f, 0.40f, 0.6f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -4.2f, 0.40f, -6.4f, 0.2f, 0.40f, 0.6f, 0, 1.5f);
+	add_solid(T_WOOD, T_WOOD, -1, -6.0f, 0.20f, -8.65f, 1.0f, 0.20f, 0.5f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -10.2f, 0.30f, -8.6f, 0.45f, 0.30f, 0.45f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, -2.6f, 0.30f, -8.6f, 0.45f, 0.30f, 0.45f, 0, 1.5f);
+	add_solid(T_WOOD, -1, -1, -6.0f, 3.4f, -11.85f, 2.3f, 0.5f, 0.1f, 0, 2.0f);
+	add_sign("HANGOUT", v3(-6.0f, 3.4f, -11.735f), v3(-1, 0, 0), 0.7f, 1.0f, 0.86f, 0.25f);
+
+	/* shop: counter, shelves behind it, a red awning and a hanging sign */
+	add_solid(T_WOOD, T_CONC, -1, 9.0f, 0.55f, 0.0f, 0.5f, 0.55f, 3.2f, 0, 2.0f);
+	for (int i = 0; i < 3; i++) add_solid(T_WOOD, -1, -1, 11.4f, 1.0f + 0.8f * (float)i, 0.0f, 0.5f, 0.05f, 4.2f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, 11.4f, 1.5f, -4.2f, 0.5f, 1.5f, 0.08f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, 11.4f, 1.5f,  4.2f, 0.5f, 1.5f, 0.08f, 0, 2.0f);
+	add_solid(T_COUCH, -1, -1, 9.5f, 3.3f, 0.0f, 2.2f, 0.1f, 4.4f, 0, 1.5f);
+	add_solid(T_WOOD, -1, -1, 7.5f, 1.6f, -4.2f, 0.12f, 1.6f, 0.12f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, 7.5f, 1.6f,  4.2f, 0.12f, 1.6f, 0.12f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, 7.45f, 4.1f, 0.0f, 0.08f, 0.5f, 2.0f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, 7.45f, 5.3f, -1.7f, 0.04f, 0.7f, 0.04f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, 7.45f, 5.3f,  1.7f, 0.04f, 0.7f, 0.04f, 0, 2.0f);
+	add_solid(T_CONC, -1, -1, 6.3f, 0.45f, -1.6f, 0.35f, 0.45f, 0.35f, 0, 1.5f);                         /* two display stands */
+	add_solid(T_CONC, -1, -1, 6.3f, 0.45f,  1.6f, 0.35f, 0.45f, 0.35f, 0, 1.5f);
+	add_sign("SHOP", v3(7.36f, 4.1f, 0.0f), v3(0, 0, 1), 0.8f, 1.0f, 0.86f, 0.25f);
+
+	/* the portal to the monster game: a doorway in the north wall with a mat in front of it */
+	add_solid(T_WOOD, -1, -1, PORTAL_X - 1.7f, 1.5f, -11.65f, 0.25f, 1.5f, 0.3f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, PORTAL_X + 1.7f, 1.5f, -11.65f, 0.25f, 1.5f, 0.3f, 0, 2.0f);
+	add_solid(T_WOOD, -1, -1, PORTAL_X, 3.15f, -11.65f, 2.0f, 0.15f, 0.3f, 0, 2.0f);
+	add_solid(T_RUG, -1, -1, PORTAL_X, 1.5f, -11.9f, 1.5f, 1.5f, 0.08f, 0, 1.5f);
+	add_solid(T_WOOD, -1, -1, PORTAL_X, 4.2f, -11.85f, 2.5f, 0.5f, 0.1f, 0, 2.0f);
+	add_solid(T_RUG, T_RUG, T_RUG, PORTAL_X, 0.02f, PORTAL_Z, 1.7f, 0.02f, 1.2f, 0, 1.5f);
+	add_sign("MONSTER TAG", v3(PORTAL_X, 4.2f, -11.735f), v3(-1, 0, 0), 0.5f, 1.0f, 0.25f, 0.15f);
+
+	/* things to climb and bounce off */
+	add_solid(T_CONC, -1, -1, -9.5f, 0.4f, 7.0f, 2.5f, 0.4f, 2.0f, 0, 2.0f);
+	add_solid(T_CONC, -1, -1, -10.5f, 0.8f, 10.0f, 1.5f, 0.8f, 1.5f, 0, 2.0f);
+	add_solid(T_BRICK, T_CEIL, T_CEIL, 5.0f, 3.0f, 9.5f, 0.4f, 3.0f, 0.4f, 0, 2.0f);
+	add_solid(T_BRICK, T_CEIL, T_CEIL, -5.0f, 3.0f, 9.5f, 0.4f, 3.0f, 0.4f, 0, 2.0f);
+	add_solid(T_COUCH, -1, -1, 3.5f, 0.30f, -6.0f, 0.45f, 0.30f, 0.45f, 0, 1.5f);
+	add_solid(T_COUCH, -1, -1, 1.8f, 0.30f, -7.2f, 0.45f, 0.30f, 0.45f, 0, 1.5f);
+}
+
 static void build_level(void)
 {
 	static bool mask[MAP_H][MAP_W];
 	g_nSolids = 0;
+	g_nSigns = 0;
+	g_buildZone = 0;
 	float W = (float)MAP_W * CELL, Hh = (float)MAP_H * CELL;
 	add_solid(T_CONC, T_CARPET, T_CONC, 0.0f, -0.5f, 0.0f, W * 0.5f + 1.0f, 0.5f, Hh * 0.5f + 1.0f, 0.0f, 2.0f);   /* floor */
 	float topY = lvl_y(NUM_LVL - 1) + AIR_H;
@@ -1841,7 +2002,11 @@ static void build_level(void)
 		V3 c = v3sub(mid, v3mul(n, hy));
 		add_solid(T_CONC, -1, -1, c.x, c.y, c.z, CELL * 0.5f, hy, hz, ang, 2.0f);
 	}
-	build_grid();
+	build_grid(0);
+	g_buildZone = 1;                                            /* now the hangout */
+	build_lobby();
+	build_grid(1);
+	g_buildZone = 0;
 }
 
 /* local -> world rotation about X (and its inverse), used by solids */
@@ -2072,13 +2237,14 @@ static int random_node(void)       /* walkable, reachable, not on a ramp */
  * ------------------------------------------------------------------------- */
 typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 
-#define MAX_STATIC_VERTS 7600
+#define MAX_STATIC_VERTS 13000
 #define HUD_VERTS        6400
 #define UI_VERTS         4600
 static Vertex g_cpuVerts[MAX_STATIC_VERTS];
 static int    g_nVerts;
 static Vertex *g_vbo;
-static int    g_texStart[NUM_TEX], g_texCount[NUM_TEX];
+static int    g_texStart[2][NUM_TEX], g_texCount[2][NUM_TEX];     /* per place: backrooms / hangout */
+static int    g_signStart[2], g_signCount[2];
 static int    g_cubeStart, g_quadStart, g_ringStart;
 static int    g_faceStart, g_faceCount;               /* the face patch drawn on the front of every head */
 static int    g_sphereStart[3], g_sphereCount[3];     /* 3 levels of detail: smooth, medium, rough */
@@ -2191,16 +2357,44 @@ static Vertex face_vertex(float tj, float ti)
 	return v;
 }
 
+/* one word of a wall sign, written with the pixel font as little quads */
+static void emit_sign(const SignDef *sg)
+{
+	int n = (int)strlen(sg->text);
+	float cw = sg->h * 0.75f;                                  /* a font cell is 6 wide x 8 tall */
+	float total = (float)n * cw;
+	for (int i = 0; i < n; i++) {
+		int cell = font_cell(sg->text[i]);
+		if (cell == 1) continue;
+		float u0 = (float)((cell % 8) * 8) / 64.0f, u1 = (float)((cell % 8) * 8 + 6) / 64.0f;
+		float vt = 1.0f - (float)((cell / 8) * 8) / 64.0f, vb = 1.0f - (float)((cell / 8) * 8 + 8) / 64.0f;   /* textures are upside-down on the GPU */
+		V3 l = v3add(sg->c, v3mul(sg->right, -0.5f * total + (float)i * cw));
+		V3 r = v3add(l, v3mul(sg->right, cw));
+		float yt = sg->c.y + 0.5f * sg->h, yb = sg->c.y - 0.5f * sg->h;
+		Vertex q[4] = {
+			{ l.x, yt, l.z, u0, vt, sg->r, sg->g, sg->b, 1.0f }, { r.x, yt, r.z, u1, vt, sg->r, sg->g, sg->b, 1.0f },
+			{ r.x, yb, r.z, u1, vb, sg->r, sg->g, sg->b, 1.0f }, { l.x, yb, l.z, u0, vb, sg->r, sg->g, sg->b, 1.0f }
+		};
+		push_quad(q);
+	}
+}
+
 static bool build_geometry(void)
 {
 	g_nVerts = 0;
-	for (int t = 0; t < NUM_TEX; t++) {
-		g_texStart[t] = g_nVerts;
-		for (int i = 0; i < g_nSolids; i++) {
-			const Solid *s = &g_solids[i];
-			emit_box(s->c, s->h, s->cs, s->sn, s->tile, true, s, t);
+	for (int z = 0; z < 2; z++) {
+		for (int t = 0; t < NUM_TEX; t++) {
+			g_texStart[z][t] = g_nVerts;
+			for (int i = 0; i < g_nSolids; i++) {
+				const Solid *s = &g_solids[i];
+				if (s->zone != z) continue;
+				emit_box(s->c, s->h, s->cs, s->sn, s->tile, true, s, t);
+			}
+			g_texCount[z][t] = g_nVerts - g_texStart[z][t];
 		}
-		g_texCount[t] = g_nVerts - g_texStart[t];
+		g_signStart[z] = g_nVerts;
+		for (int i = 0; i < g_nSigns; i++) if (g_signs[i].zone == z) emit_sign(&g_signs[i]);
+		g_signCount[z] = g_nVerts - g_signStart[z];
 	}
 	/* unit cube (side 1, centred) used for the arm segments */
 	g_cubeStart = g_nVerts;
@@ -2753,7 +2947,7 @@ static int sfx_surface_at(V3 p, float r)
 		if (depth > bestDepth) {
 			bestDepth = depth;
 			int tex = face_tex(s, ax, sg > 0.0f ? 1 : -1);
-			best = (tex == T_CARPET) ? SFX_CARPET : (tex == T_CONC ? SFX_CONC : SFX_WALL);
+			best = (tex == T_CARPET || tex == T_RUG || tex == T_COUCH) ? SFX_CARPET : ((tex == T_CONC || tex == T_BRICK) ? SFX_CONC : SFX_WALL);
 		}
 	}
 	return best;
@@ -2992,11 +3186,10 @@ static void body_collide(Actor *a, bool friction)
 	}
 }
 
-static void place_actor(int e, int node)
+static void place_actor_pos(int e, V3 pos)
 {
 	Actor *a = &g_act[e];
-	V3 p = node_pos(node);
-	a->pos = v3(p.x, p.y + 0.9f, p.z);
+	a->pos = pos;
 	a->vel = v3(0, 0, 0);
 	a->holder = -1; a->tear = 0.0f; a->tearBase = 1e9f; a->injured = false; a->stun = 0.0f;
 	a->fly = 0.0f; a->heldFor = 0.0f; a->throwVel = v3(0, 0, 0); a->stretch = 1.0f;
@@ -3020,6 +3213,12 @@ static void place_actor(int e, int node)
 	for (int i = 0; i < NUM_ACTORS; i++)
 		for (int h = 0; h < 2; h++)
 			if (g_act[i].hand[h].held == e) g_act[i].hand[h].held = -1;
+}
+
+static void place_actor(int e, int node)
+{
+	V3 p = node_pos(node);
+	place_actor_pos(e, v3(p.x, p.y + 0.9f, p.z));
 }
 
 /* One fixed 1/60 s simulation step for one actor.  dyaw/dpitch = look change (radians). */
@@ -3294,7 +3493,8 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	for (int h = 0; h < 2; h++) a->hand[h].elbow = arm_elbow(a, h, shoulder_pos(a, h), a->hand[h].H);
 	if (a->pos.y < -12.0f || fabsf(a->pos.x) > 60.0f || fabsf(a->pos.z) > 60.0f) {
 		for (int h = 0; h < 2; h++) release_hand(a, h);
-		place_actor(e, e == 0 ? g_spawnNode : random_node());
+		if (g_zone == 1) place_actor_pos(e, lobby_spawn(e));
+		else place_actor(e, e == 0 ? g_spawnNode : random_node());
 	}
 }
 
@@ -3723,6 +3923,11 @@ static struct {
 	u64   pingSentAt;
 	u16   pingSeq;
 	int   nPlayers;
+	int   playMask;             /* players who walked into the portal (queued / playing the round) */
+	int   nQueued;
+	bool  queued;              /* ... and you are one of them */
+	bool  inGame;              /* you are inside the round (backrooms), not in the hangout */
+	bool  portalWas;           /* you were standing in the portal last frame */
 } g_net;
 
 static void put_i16(u8 *p, float v, float scale)
@@ -3779,7 +3984,8 @@ static void net_add_remote(int id)
 		a->alive = true;
 		a->skin = (g_set.furSkin + s) % 6;
 		a->target = -1;
-		place_actor(s, node_id(0, 5, 5));
+		if (g_zone == 1) place_actor_pos(s, lobby_spawn(id));
+		else place_actor(s, node_id(0, 5, 5));
 		a->reach = ARM_REACH;
 		a->aspeed = 1.0f;
 		return;
@@ -3813,14 +4019,15 @@ static int net_spawn_node(int seed, int id)
 }
 
 /* a new round (or first look at the lobby): reset everybody */
-static void net_begin_round(int round, int monId, int seed, int aliveM)
+static void net_begin_round(int round, int monId, int seed, int aliveM, bool inGame)
 {
 	g_round = round;
+	g_zone = inGame ? 0 : 1;                       /* round = backrooms, everything else = hangout */
 	g_quality = 0; g_slowFrames = 0;
 	memset(g_gib, 0, sizeof(g_gib));
 	memset(g_half, 0, sizeof(g_half));
 	g_deadT = 0.0f; g_hurt = 0.0f; g_catcher = -1;
-	g_monster = (monId == 255) ? -1 : net_slot_of(monId);
+	g_monster = (monId == 255 || !inGame) ? -1 : net_slot_of(monId);
 	int center = node_id(0, 5, 5);
 	for (int e = 0; e < NUM_ACTORS; e++) {
 		bool here = (e == 0) || g_nr[e].used;
@@ -3830,15 +4037,16 @@ static void net_begin_round(int round, int monId, int seed, int aliveM)
 		memset(a, 0, sizeof(*a));
 		if (!here) continue;
 		int id = net_id_of_slot(e);
-		a->alive = (id < 8) && (((aliveM >> id) & 1) != 0);
-		a->monster = (monId != 255 && id == monId);
+		a->alive = !inGame || ((id < 8) && (((aliveM >> id) & 1) != 0));       /* in the hangout everybody is simply there */
+		a->monster = inGame && (monId != 255 && id == monId);
 		a->skin = (e == 0) ? g_set.furSkin : keepSkin % 6;
 		a->yaw = (e == 0) ? ky : 0.0f;
 		a->pitch = (e == 0) ? kp : 0.0f;
 		a->target = -1;
 		int node = center;
 		if (e == 0 && !a->monster) node = net_spawn_node(seed, id);
-		place_actor(e, node);
+		if (!inGame) place_actor_pos(e, lobby_spawn(id));
+		else place_actor(e, node);
 		a->reach = ARM_REACH;
 		a->aspeed = 1.0f;
 		if (e == 0) g_spawnNode = node;
@@ -4296,14 +4504,20 @@ static void voice_frame(void)
 /* the server's world snapshot: players present, round clock, who is the monster, who is alive, poses */
 static void net_on_snapshot(const u8 *m, int len)
 {
-	if (len < 12 || g_net.myId < 0 || g_net.myId >= NUM_ACTORS) return;
+	if (len < 13 || g_net.myId < 0 || g_net.myId >= NUM_ACTORS) return;
 	int phase = m[1] & 3;
 	int round = m[2] | (m[3] << 8);
 	int monId = m[4];
 	bool monWon = (m[5] & 1) != 0;
 	float left = (float)(m[6] | (m[7] << 8)) * 0.1f;
 	int presentM = m[8], aliveM = m[9], seed = m[10], cnt = m[11];
+	int playM = m[12];                                   /* who walked into the portal */
 	bool first = !g_net.gotSnap;
+	const bool inGame = (phase != 0) && (((playM >> g_net.myId) & 1) != 0);       /* you are inside a round */
+	g_net.playMask = playM;
+	g_net.queued = ((playM >> g_net.myId) & 1) != 0;
+	g_net.nQueued = 0;
+	for (int i = 0; i < 8; i++) if ((playM >> i) & 1) g_net.nQueued++;
 
 	/* who is here */
 	g_net.nPlayers = 0;
@@ -4316,34 +4530,39 @@ static void net_on_snapshot(const u8 *m, int len)
 		else if (!here && slot >= 0) net_drop_remote(slot);
 	}
 
-	/* new round, or the round was called off and we are back in the lobby */
-	if (first || round != g_net.round || (phase == 0 && g_phase != PH_WAIT)) {
+	/* you go into the round (backrooms) or come back out of it (hangout) */
+	if (first || (inGame && round != g_net.round) || inGame != g_net.inGame) {
 		g_net.round = round;
-		net_begin_round(round, monId, seed, aliveM);
+		g_net.inGame = inGame;
+		net_begin_round(round, monId, seed, aliveM, inGame);
 	}
+	g_net.round = round;
 	g_net.gotSnap = true;
 
 	/* the round clock */
 	static const int k_phaseMap[4] = { PH_WAIT, PH_INTERMISSION, PH_RUNNING, PH_END };
 	int np = k_phaseMap[phase];
 	if (np != g_phase) {
-		if (np == PH_END) end_round(monWon);
+		if (np == PH_END) { if (inGame) end_round(monWon); else g_phase = np; }      /* only the people in the round get a result */
 		else {
 			g_phase = np;
-			if (np == PH_RUNNING && g_act[0].alive) set_msg(g_act[0].monster ? "GO! CATCH THEM ALL" : "GO! RUN!", 120);
+			if (np == PH_RUNNING && inGame && g_act[0].alive) set_msg(g_act[0].monster ? "GO! CATCH THEM ALL" : "GO! RUN!", 120);
 		}
 	}
 	if (g_phase == np) g_phaseT = left;
 
-	/* the dead stay dead until the next round */
+	/* who you can see: only the players in the same place as you (hangout or round).  In a round the dead stay dead. */
 	for (int e = 0; e < NUM_ACTORS; e++) {
 		int id = net_id_of_slot(e);
 		if (id >= 8 || (e > 0 && !g_nr[e].used)) continue;
-		if (!((aliveM >> id) & 1) && g_act[e].alive) g_act[e].alive = false;
+		bool theirIn = (phase != 0) && (((playM >> id) & 1) != 0);
+		if (e > 0 && theirIn != inGame) { g_act[e].alive = false; g_nr[e].fresh = true; continue; }      /* somewhere else: hidden */
+		if (inGame) { if (!((aliveM >> id) & 1) && g_act[e].alive) g_act[e].alive = false; }
+		else if (e > 0 && !g_act[e].alive) { g_act[e].alive = true; g_nr[e].fresh = true; }              /* back in the hangout */
 	}
 
 	/* everybody's pose */
-	int off = 12;
+	int off = 13;
 	for (int i = 0; i < cnt; i++) {
 		if (off + 1 + POSE_LEN > len) break;
 		int slot = net_slot_of(m[off]);
@@ -4421,6 +4640,20 @@ static void net_frame(float dt)
 	if (g_net.holdGrace > 0.0f) g_net.holdGrace -= dt;
 	g_net.sendT -= dt;
 	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); }
+	if (g_zone == 1 && g_act[0].alive) {                         /* the portal to the monster game */
+		const Actor *me = &g_act[0];
+		float dx = me->pos.x - PORTAL_X, dz = me->pos.z - PORTAL_Z;
+		bool inside = (dx * dx + dz * dz < PORTAL_RADIUS * PORTAL_RADIUS) && me->pos.y < 3.0f;
+		if (inside && !g_net.portalWas) {                        /* stepping in = join the queue, stepping in again = leave it */
+			if (g_phase != PH_WAIT) set_msg("A ROUND IS RUNNING - TRY AGAIN SOON", 150);
+			else {
+				u8 jm[2] = { 'G', (u8)(g_net.queued ? 0 : 1) };
+				nt_send_event(jm, 2);
+				set_msg(g_net.queued ? "LEFT THE QUEUE" : "JOINING MONSTER TAG...", 120);
+			}
+		}
+		g_net.portalWas = inside;
+	}
 	g_net.pingT -= dt;
 	if (g_net.pingT <= 0.0f) {
 		g_net.pingT = 1.0f;
@@ -4434,7 +4667,7 @@ static void net_frame(float dt)
 /* the round clock while online: the server decides, we only count down between snapshots */
 static void net_round_tick(void)
 {
-	if (g_phase != PH_WAIT && g_phaseT > 0.0f) g_phaseT -= DT;
+	if (g_phaseT > 0.0f) g_phaseT -= DT;
 	if (g_phase == PH_RUNNING && !g_act[0].alive) g_deadT += DT;
 }
 
@@ -4770,25 +5003,28 @@ static void hud_build(void)
 	if (secs < 0) secs = 0;
 	char buf[64];
 
+	const bool hang = g_online && g_zone == 1;                  /* in the hangout: no round, no timer */
 	const bool watching = dead && g_online && g_catcher < 0;      /* online: you joined during a round and just watch */
 	if (dead && !watching) vb_rect(b, 0, 0, 400, 240, (Col){ 0.30f, 0.0f, 0.0f, 0.38f });
 
 	/* top bar: role, timer, runners */
-	const char *role = dead ? "SPECTATING" : (g_phase == PH_WAIT ? "LOBBY" : (me->monster ? "YOU: MONSTER" : "YOU: RUNNER"));
-	vb_text_sh(b, 8, 8, 2, role, dead ? C_GREY : (g_phase == PH_WAIT ? C_CREAM : (me->monster ? C_RED : C_GREEN)));
-	if (g_phase == PH_RUNNING) {
+	const char *role = hang ? "HANGOUT" : (dead ? "SPECTATING" : (g_phase == PH_WAIT ? "LOBBY" : (me->monster ? "YOU: MONSTER" : "YOU: RUNNER")));
+	vb_text_sh(b, 8, 8, 2, role, hang ? C_CREAM : (dead ? C_GREY : (g_phase == PH_WAIT ? C_CREAM : (me->monster ? C_RED : C_GREEN))));
+	if (g_phase == PH_RUNNING && !hang) {
 		snprintf(buf, sizeof(buf), "%d:%02d", secs / 60, secs % 60);
 		vb_text_c(b, 200, 6, 3, buf, secs <= 10 ? C_RED : C_WHITE, true);
 	}
-	snprintf(buf, sizeof(buf), "RUNNERS %d", count_runners());
-	vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 8, 2, buf, C_CREAM);
-	snprintf(buf, sizeof(buf), "ROUND %d", g_round);
-	vb_text_sh(b, 8, 28, 1, buf, C_GREY);
+	if (!hang) {
+		snprintf(buf, sizeof(buf), "RUNNERS %d", count_runners());
+		vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 8, 2, buf, C_CREAM);
+		snprintf(buf, sizeof(buf), "ROUND %d", g_round);
+		vb_text_sh(b, 8, 28, 1, buf, C_GREY);
+	}
 	snprintf(buf, sizeof(buf), "%d FPS Q%d", (int)(g_fps + 0.5f), g_quality);      /* Q0 = full detail, Q2 = the game lowered detail to keep up */
 	vb_text_sh(b, 392.0f - (float)text_w(buf, 1), 230, 1, buf, g_fps < 50.0f ? C_YELLOW : C_GREY);
 
 	/* intermission: big countdown */
-	if (g_phase == PH_INTERMISSION) {
+	if (g_phase == PH_INTERMISSION && !hang) {
 		vb_text_c(b, 200, 52, 3, "INTERMISSION", C_YELLOW, true);
 		snprintf(buf, sizeof(buf), "%d", secs);
 		vb_text_c(b, 200, 88, 8, buf, secs <= 3 ? C_RED : C_WHITE, true);
@@ -4802,13 +5038,23 @@ static void hud_build(void)
 		vb_text_c(b, 200, 188, 1, "THE MONSTER IS RELEASED WHEN THE TIMER HITS 0", C_GREY, true);
 	}
 
-	/* waiting for other players (online lobby) */
-	if (g_phase == PH_WAIT && !dead) {
-		vb_text_c(b, 200, 52, 3, "WAITING FOR PLAYERS", C_YELLOW, true);
-		snprintf(buf, sizeof(buf), "%d OF %d PLAYERS HERE", g_net.nPlayers, NUM_ACTORS);
-		vb_text_c(b, 200, 96, 2, buf, C_CREAM, true);
-		vb_text_c(b, 200, 124, 1, "A ROUND STARTS WHEN 2 OR MORE PLAYERS ARE ONLINE", C_GREY, true);
-		vb_text_c(b, 200, 138, 1, "YOU CAN PRACTISE MOVING AROUND UNTIL THEN", C_GREY, true);
+	/* the hangout: just a place to be (the game starts only for people who walk into the portal) */
+	if (hang) {
+		vb_text_c(b, 200, 34, 3, "HANGOUT", C_YELLOW, true);
+		snprintf(buf, sizeof(buf), "%d PLAYERS HERE", g_net.nPlayers);
+		vb_text_c(b, 200, 62, 1, buf, C_CREAM, true);
+		if (g_net.queued) {
+			if (g_net.nQueued >= 2 && g_phaseT > 0.05f) {
+				snprintf(buf, sizeof(buf), "ROUND STARTS IN %d", secs);
+				vb_text_c(b, 200, 78, 2, buf, C_GREEN, true);
+			} else {
+				vb_text_c(b, 200, 78, 1, "IN THE QUEUE - WAITING FOR MORE PLAYERS", C_GREEN, true);
+			}
+		} else if (g_phase != PH_WAIT) {
+			vb_text_c(b, 200, 78, 1, "A ROUND IS RUNNING - JOIN THE NEXT ONE", C_GREY, true);
+		} else {
+			vb_text_c(b, 200, 78, 1, "WALK INTO THE PORTAL TO PLAY MONSTER TAG", C_GREY, true);
+		}
 	}
 
 	/* you died */
@@ -4830,7 +5076,7 @@ static void hud_build(void)
 			else          snprintf(buf, sizeof(buf), "ROUND ENDS IN %d", (int)ceilf(fmaxf(4.0f - g_deadT, 0.0f)));
 		} else            snprintf(buf, sizeof(buf), "NEXT ROUND IN %d", secs);
 		vb_text_c(b, 200, 158, 2, buf, C_GREY, true);
-	} else if (g_phase == PH_END) {
+	} else if (g_phase == PH_END && !hang) {
 		if (g_msgTimer > 0) vb_text_c(b, 200, 92, 3, g_msg, C_YELLOW, true);
 		snprintf(buf, sizeof(buf), "NEXT ROUND IN %d", secs);
 		vb_text_c(b, 200, 136, 2, buf, C_CREAM, true);
@@ -5006,22 +5252,26 @@ static void ui_build(void)
 	vb_init(b, g_uiStart, UI_VERTS);
 	char buf[64];
 	const Actor *me = &g_act[0];
+	const bool hang = g_online && g_zone == 1;
 
 	/* header */
 	vb_rect(b, 0, 0, 320, 34, C_HDR);
 	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
-	snprintf(buf, sizeof(buf), "ROUND %d", g_round);
+	if (hang) snprintf(buf, sizeof(buf), "HANGOUT"); else snprintf(buf, sizeof(buf), "ROUND %d", g_round);
 	vb_text(b, 8, 4, 2, buf, C_YELLOW);
 	{
-		const char *role = !me->alive ? "OUT" : (g_phase == PH_WAIT ? "LOBBY" : (me->monster ? "MONSTER" : "RUNNER"));
-		Col rc = !me->alive ? C_GREY : (g_phase == PH_WAIT ? C_CREAM : (me->monster ? C_RED : C_GREEN));
+		const char *role = hang ? "ONLINE" : (!me->alive ? "OUT" : (g_phase == PH_WAIT ? "LOBBY" : (me->monster ? "MONSTER" : "RUNNER")));
+		Col rc = hang ? C_CREAM : (!me->alive ? C_GREY : (g_phase == PH_WAIT ? C_CREAM : (me->monster ? C_RED : C_GREEN)));
 		float w = (float)text_w(role, 1) + 10.0f;
 		vb_rect(b, 104, 5, w, 14, rc);
 		vb_text(b, 109, 9, 1, role, (Col){ 0.05f, 0.04f, 0.02f, 1.0f });
 	}
 	int secs = (int)ceilf(g_phaseT);
 	if (secs < 0) secs = 0;
-	if (g_phase == PH_WAIT)          snprintf(buf, sizeof(buf), "WAITING FOR PLAYERS  (%d HERE)", g_net.nPlayers);
+	if (hang) {
+		if (g_net.queued) snprintf(buf, sizeof(buf), "IN QUEUE  %d QUEUED  %d HERE", g_net.nQueued, g_net.nPlayers);
+		else              snprintf(buf, sizeof(buf), "%d PLAYERS HERE", g_net.nPlayers);
+	} else if (g_phase == PH_WAIT)   snprintf(buf, sizeof(buf), "WAITING FOR PLAYERS  (%d HERE)", g_net.nPlayers);
 	else if (g_phase == PH_INTERMISSION)  snprintf(buf, sizeof(buf), "INTERMISSION  MONSTER FREE IN %d", secs);
 	else if (g_phase == PH_RUNNING)  snprintf(buf, sizeof(buf), "TIME %d:%02d   RUNNERS LEFT %d", secs / 60, secs % 60, count_runners());
 	else                             snprintf(buf, sizeof(buf), "ROUND OVER  NEXT IN %d", secs);
@@ -5216,6 +5466,7 @@ static bool hit(int px, int py, int x, int y, int w, int h) { return px >= x && 
 static void menu_begin_online(void)
 {
 	g_menuNote[0] = 0;
+	g_zone = 0;
 	if (!g_serverHost[0]) {
 		server_edit();
 		if (!g_serverHost[0]) { snprintf(g_menuNote, sizeof(g_menuNote), "TYPE YOUR SERVER NAME FIRST"); return; }
@@ -5238,6 +5489,7 @@ static void return_to_menu(const char *note)
 	memset(g_half, 0, sizeof(g_half));
 	g_hurt = g_slap = g_shake = 0.0f;
 	g_monster = 0;
+	g_zone = 0;
 	g_phase = PH_INTERMISSION;
 	g_msgTimer = 0;
 	g_scene = SC_MENU;
@@ -5279,6 +5531,7 @@ static void menu_frame(u32 down)
 		}
 		if (goOffline) {
 			g_online = false;
+			g_zone = 0;
 			g_menuNote[0] = 0;
 			g_round = 0; g_wins = g_losses = 0;
 			start_round();
@@ -6170,7 +6423,8 @@ static void render_scene(void)
 
 	/* static world, grouped by texture */
 	for (int t = 0; t < NUM_TEX; t++)
-		draw_range(&vp, t, g_texStart[t], g_texCount[t], k_white);
+		draw_range(&vp, t, g_texStart[g_zone][t], g_texCount[g_zone][t], k_white);
+	draw_range(&vp, T_FONT, g_signStart[g_zone], g_signCount[g_zone], k_white);      /* wall signs (after the walls, they have see-through corners) */
 
 	/* drop shadows under bodies and your hands (blended, no depth writes) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
@@ -6306,7 +6560,8 @@ int main(int argc, char **argv)
 		sfx_init();                                /* build the sound effects */
 		server_load();                             /* remembered server name (online) */
 		net_reset();
-		g_scene = SC_MENU;                         /* the game itself starts from the ONLINE / OFFLINE menu */
+		g_scene = SC_MENU;                         /* the ONLINE / OFFLINE menu is only the fallback */
+		if (g_serverHost[0]) menu_begin_online();   /* straight into the online hangout */
 	} else {
 		consoleInit(GFX_BOTTOM, NULL);
 		printf("Init failed (texture/vertex memory).\nPress START to exit.\n");
