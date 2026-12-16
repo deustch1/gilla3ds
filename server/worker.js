@@ -6,17 +6,19 @@
 //    * every 3DS connects with a WebSocket to  wss://<your-worker>/ws
 //    * each 3DS sends its own pose ~15x a second; the server bundles everybody's poses into
 //      one snapshot and sends it back ~15x a second
-//    * the server runs the round clock (lobby -> intermission -> round -> end), picks the
-//      monster, and keeps track of who is alive
+//    * everybody starts in the HANGOUT (just a place to be, no rounds).  A player who walks into the portal in the
+//      game sends 'G' 1 and is queued.  When 2 or more are queued the server runs a short countdown, then the round
+//      clock (intermission -> round -> end) for the QUEUED players only, picks the monster, and keeps track of who is
+//      alive.  Everybody else stays in the hangout.  When the round ends everybody is back in the hangout.
 //    * rips and throws are small one-shot events that the monster's 3DS sends
 //
 //  Nothing runs while nobody is playing (a Durable Object sleeps and costs nothing).
 //
 //  Message layout (all binary).  POSE = 36 bytes, see main.c "ONLINE, part 2".
-//    client -> server : 'P' POSE | 'R' victim | 'H' victim vx vy vz (i16 x100) | 'p' seqLo seqHi | 'V' seq predLo predHi index data...
+//    client -> server : 'P' POSE | 'G' 1/0 (join / leave the queue) | 'R' victim | 'H' victim vx vy vz (i16 x100) | 'p' seqLo seqHi | 'V' seq predLo predHi index data...
 //    server -> client : 'W' id proto | 'T' snapshot | 'R' victim by | 'H' victim vx vy vz | 'p' seq | 'F' | 'V' sender seq predLo predHi index data...
 //    snapshot 'T'     : [0]'T' [1]phase [2,3]round [4]monster [5]flags(bit0 = monster won)
-//                       [6,7]time left in 1/10 s [8]presentMask [9]aliveMask [10]seed [11]count
+//                       [6,7]time left in 1/10 s [8]presentMask [9]aliveMask [10]seed [11]count [12]playMask (queued / in the round)
 //                       then count x ( id, POSE[36] )
 // ============================================================================
 
@@ -25,6 +27,7 @@ const POSE_LEN = 36;
 const PROTO = 1;
 const TICK_MS = 66;               // snapshot rate (~15 per second)
 const MIN_PLAYERS = 2;
+const QUEUE_MS = 15000;              // countdown once 2 or more players are queued
 const INTERMISSION_MS = 8000;
 const ROUND_MS = 75000;
 const END_MS = 5000;
@@ -81,6 +84,7 @@ export class Room {
     this.monster = 255;
     this.alive = 0;
     this.present = 0;
+    this.play = 0;                 // who is queued / in the round (bit per player)
     this.phaseEnd = 0;
     this.monsterWon = 0;
     this.seed = 0;
@@ -106,9 +110,8 @@ export class Room {
     const p = { id, ws: server, pose: null, seen: Date.now() };
     this.slots[id] = p;
     this.present |= 1 << id;
-    // joining the lobby / the intermission = you play this round; joining later = you watch
-    if (this.phase === WAIT || this.phase === INTER) this.alive |= 1 << id;
-    else this.alive &= ~(1 << id);
+    this.alive &= ~(1 << id);                   // a new player starts in the hangout
+    this.play &= ~(1 << id);
 
     server.addEventListener("message", (ev) => this.onMessage(p, ev.data));
     server.addEventListener("close", () => this.drop(p));
@@ -124,6 +127,7 @@ export class Room {
     this.slots[p.id] = null;
     this.present &= ~(1 << p.id);
     this.alive &= ~(1 << p.id);
+    this.play &= ~(1 << p.id);
     try { p.ws.close(1000, "bye"); } catch (e) {}
     if (this.present === 0) {                 // empty room: go back to sleep
       if (this.timer) { clearInterval(this.timer); this.timer = null; }
@@ -139,6 +143,11 @@ export class Room {
     switch (b[0]) {
       case 0x50:                                           // 'P' pose
         if (b.length === 1 + POSE_LEN) p.pose = b.slice(1);
+        break;
+      case 0x47:                                           // 'G' walk into the portal: join / leave the queue (only between rounds)
+        if (b.length >= 2 && this.phase === WAIT) {
+          if (b[1]) this.play |= 1 << p.id; else this.play &= ~(1 << p.id);
+        }
         break;
       case 0x52:                                           // 'R' rip: only the monster, only during a round
         if (b.length >= 2) this.onRip(p, b[1]);
@@ -179,10 +188,10 @@ export class Room {
   // ---- the round clock ------------------------------------------------------
   startRound(now) {
     const ids = [];
-    for (let i = 0; i < MAX_PLAYERS; i++) if ((this.present >> i) & 1) ids.push(i);
+    for (let i = 0; i < MAX_PLAYERS; i++) if ((this.play >> i) & 1) ids.push(i);
     this.round = (this.round + 1) & 0xffff;
     this.monster = ids[Math.floor(Math.random() * ids.length)];
-    this.alive = this.present;
+    this.alive = this.play;
     this.monsterWon = 0;
     this.seed = Math.floor(Math.random() * 256);
     this.phase = INTER;
@@ -192,7 +201,7 @@ export class Room {
   toWait() {
     this.phase = WAIT;
     this.monster = 255;
-    this.alive = this.present;
+    this.alive = this.play;
     this.phaseEnd = 0;
   }
 
@@ -203,28 +212,31 @@ export class Room {
   }
 
   stepRound(now) {
-    const n = popcount(this.present);
+    const n = popcount(this.play);               // only queued players count for a round
     switch (this.phase) {
       case WAIT:
-        this.alive = this.present;
+        this.alive = this.play;
         this.monster = 255;
-        if (n >= MIN_PLAYERS) this.startRound(now);
+        if (n >= MIN_PLAYERS) {
+          if (!this.phaseEnd) this.phaseEnd = now + QUEUE_MS;      // start the countdown
+          else if (now >= this.phaseEnd) this.startRound(now);
+        } else this.phaseEnd = 0;
         break;
       case INTER:
         if (n < MIN_PLAYERS) this.toWait();
-        else if (!((this.present >> this.monster) & 1)) this.startRound(now);   // the monster left: draw again
+        else if (!((this.play >> this.monster) & 1)) this.startRound(now);   // the monster left: draw again
         else if (now >= this.phaseEnd) { this.phase = RUN; this.phaseEnd = now + ROUND_MS; }
         break;
       case RUN: {
         if (n < MIN_PLAYERS) { this.toWait(); break; }
-        if (!((this.present >> this.monster) & 1)) { this.endRound(now, false); break; }   // monster left: runners win
+        if (!((this.play >> this.monster) & 1)) { this.endRound(now, false); break; }   // monster left: runners win
         const runners = this.alive & this.present & ~(1 << this.monster);
         if (runners === 0) this.endRound(now, true);
         else if (now >= this.phaseEnd) this.endRound(now, false);
         break;
       }
       case END:
-        if (now >= this.phaseEnd) { if (n >= MIN_PLAYERS) this.startRound(now); else this.toWait(); }
+        if (now >= this.phaseEnd) { this.play = 0; this.toWait(); }      // everybody goes back to the hangout
         break;
     }
   }
@@ -240,8 +252,8 @@ export class Room {
 
     let count = 0;
     for (const s of this.slots) if (s && s.pose) count++;
-    const left = this.phase === WAIT ? 0 : Math.max(0, Math.min(65535, Math.ceil((this.phaseEnd - now) / 100)));
-    const msg = new Uint8Array(12 + count * (1 + POSE_LEN));
+    const left = this.phaseEnd ? Math.max(0, Math.min(65535, Math.ceil((this.phaseEnd - now) / 100))) : 0;
+    const msg = new Uint8Array(13 + count * (1 + POSE_LEN));
     msg[0] = 0x54;                                // 'T'
     msg[1] = this.phase;
     msg[2] = this.round & 255;
@@ -254,10 +266,11 @@ export class Room {
     msg[9] = this.alive;
     msg[10] = this.seed;
     msg[11] = count;
-    let off = 12;
+    msg[12] = this.play;
+    let off = 13;
     for (const s of this.slots) {
       if (s && s.pose) { msg[off++] = s.id; msg.set(s.pose, off); off += POSE_LEN; }
     }
     for (const s of this.slots) if (s) { try { s.ws.send(msg); } catch (e) {} }
   }
-  }
+    }
