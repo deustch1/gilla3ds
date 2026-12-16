@@ -30,6 +30,13 @@
  *    near you are loud, people far away are quiet, and you hear which side they are on.
  *    Hearing others needs sdmc:/3ds/dspfirm.cdc on the SD card (the usual DSP firmware dump for homebrew).
  *
+ *  SOUND EFFECTS  (offline and online)
+ *    Everything is made in code (no sound files).  Your hands make a different sound on carpet, wallpaper walls
+ *    and concrete (like the grass / wood / stone sounds in Gorilla Tag), landing and body hits make a thud,
+ *    a rip makes a wet splatter, and pulling a held person apart makes a rubber stretching squeak.
+ *    Sounds need sdmc:/3ds/dspfirm.cdc on the SD card (same file as the voice chat).  Without it the game is just silent.
+ *    The master volume is SFX_VOLUME in the sound section.
+ *
  *  CONTROLS
  *    Gyro ................ look.   SELECT = recenter,  hold SELECT 1.5 s = calibrate gyro
  *    D-Pad Left/Right .... turn            D-Pad Up/Down .... look up / down
@@ -2500,6 +2507,322 @@ static void gibs_update(void)
 	}
 }
 
+/* ---------------------------------------------------------------------------
+ *  SOUND EFFECTS.  Every sound is built in code at start-up (a few short samples, about 50 KB in total) and played
+ *  on its own DSP channels (8..15 for one-shot sounds, 16 for the rubber loop; the voice chat uses 0..4).
+ *    hand / body hits : the sound depends on what you touched (carpet, wallpaper wall, concrete), louder = faster hit
+ *    rip              : wet splatter
+ *    pulling a person : a rubber squeak that gets higher and louder the more they stretch
+ *  Sounds from other people / bots are positional (quieter far away, from the left or right side).
+ * ------------------------------------------------------------------------- */
+#define SFX_RATE        16000
+#define SFX_VOICES      8
+#define SFX_CH0         8
+#define SFX_LOOP_CH     16
+#define SFX_VOLUME      1.0f      /* master volume of all sound effects (0.0 .. 1.0) */
+#define SFX_BODY_MIN    2.6f      /* body must hit something this fast (m/s) to make a thud */
+
+enum { SFX_CARPET, SFX_WALL, SFX_CONC, SFX_THUD, SFX_SPLAT, SFX_RUBBER, SFX_N };
+static const int   k_sfxLen[SFX_N]  = { 2800, 2600, 3400, 4200, 11000, 3200 };
+static const u32   k_sfxGap[SFX_N]  = { 70, 70, 70, 110, 120, 0 };                /* shortest time between two of the same sound (ms) */
+static const float k_sfxGain[SFX_N] = { 0.80f, 0.85f, 0.90f, 1.00f, 1.00f, 0.55f };
+
+static struct {
+	bool  ok;
+	s16  *mem;
+	int   off[SFX_N];
+	ndspWaveBuf wb[SFX_VOICES];
+	int   next;
+	u64   lastMs[SFX_N];
+	ndspWaveBuf loopWb;
+	bool  loopOn;
+	float loopVol, loopAmt, loopL, loopR;
+} g_sfx;
+
+static int   g_dsp = 0;                    /* 0 not tried yet, 1 sound hardware is up, -1 it would not start */
+static float g_sfxStretchAmt = 0.0f;       /* how stretched the most stretched person is right now (0..1) */
+static V3    g_sfxStretchPos;
+static u32   g_sfxSeed = 0x2468ACEu;
+
+static float sfx_rnd(void)                 /* -1 .. 1 */
+{
+	g_sfxSeed = g_sfxSeed * 1664525u + 1013904223u;
+	return (float)(g_sfxSeed >> 8) / 8388608.0f - 1.0f;
+}
+
+/* the sound hardware is shared by the voice chat and the effects: it is started once and stopped when the game exits */
+static bool dsp_acquire(void)
+{
+	if (g_dsp == 0) {
+		if (R_SUCCEEDED(ndspInit())) { ndspSetOutputMode(NDSP_OUTPUT_STEREO); g_dsp = 1; }
+		else g_dsp = -1;
+	}
+	return g_dsp == 1;
+}
+
+/* build one sample as floats (-1..1 before normalising) */
+static void sfx_gen(int id, float *o, int n)
+{
+	const float R = (float)SFX_RATE, TP = 2.0f * PI_F;
+	float ph = 0.0f, lp = 0.0f, lp2 = 0.0f;
+	float bs[7], bf[7], ba[7];                               /* the little "bubbles" inside the splatter */
+	for (int k = 0; k < 7; k++) {
+		bs[k] = 0.03f + 0.055f * (float)k + 0.02f * (sfx_rnd() * 0.5f + 0.5f);
+		bf[k] = 320.0f + 420.0f * (sfx_rnd() * 0.5f + 0.5f);
+		ba[k] = 0.35f + 0.25f * (sfx_rnd() * 0.5f + 0.5f);
+	}
+	for (int i = 0; i < n; i++) {
+		float t = (float)i / R, nz = sfx_rnd(), s = 0.0f;
+		switch (id) {
+		case SFX_CARPET:                                    /* soft, low, muffled thump */
+			ph += TP * (55.0f + 45.0f * expf(-t * 40.0f)) / R;
+			lp += (nz - lp) * 0.12f;
+			s = sinf(ph) * 0.8f * expf(-t * 38.0f) + lp * 2.0f * expf(-t * 55.0f);
+			break;
+		case SFX_WALL:                                      /* dull knock */
+			ph += TP * (150.0f + 110.0f * expf(-t * 45.0f)) / R;
+			lp += (nz - lp) * 0.35f;
+			s = sinf(ph) * 0.85f * expf(-t * 34.0f) + lp * 1.1f * expf(-t * 70.0f) + sinf(TP * 420.0f * t) * 0.25f * expf(-t * 90.0f);
+			break;
+		case SFX_CONC:                                      /* hard click with a ring */
+			ph += TP * (210.0f + 90.0f * expf(-t * 50.0f)) / R;
+			lp += (nz - lp) * 0.5f;
+			s = (nz - lp) * expf(-t * 260.0f) + sinf(ph) * 0.6f * expf(-t * 28.0f)
+			  + sinf(TP * 1180.0f * t) * 0.28f * expf(-t * 45.0f) + sinf(TP * 1730.0f * t) * 0.15f * expf(-t * 60.0f);
+			break;
+		case SFX_THUD:                                      /* heavy body hit */
+			ph += TP * (45.0f + 55.0f * expf(-t * 22.0f)) / R;
+			lp += (nz - lp) * 0.06f;
+			s = sinf(ph) * expf(-t * 14.0f) + lp * 2.5f * expf(-t * 30.0f);
+			break;
+		case SFX_SPLAT: {                                   /* crack + wet noise + low thump + bubbles */
+			float a = 0.45f - 0.35f * fminf(t / 0.4f, 1.0f);
+			lp += (nz - lp) * a;
+			s = lp * 1.9f * expf(-t * 7.0f) * (1.0f - expf(-t * 600.0f));
+			lp2 += (nz - lp2) * 0.6f;
+			s += (nz - lp2) * 0.9f * expf(-t * 140.0f);
+			ph += TP * (60.0f + 70.0f * expf(-t * 22.0f)) / R;
+			s += sinf(ph) * 0.8f * expf(-t * 16.0f);
+			for (int k = 0; k < 7; k++) {
+				float dt = t - bs[k];
+				if (dt >= 0.0f && dt < 0.10f)
+					s += sinf(TP * bf[k] * (dt - 2.25f * dt * dt)) * ba[k] * expf(-dt * 30.0f) * (1.0f - expf(-dt * 500.0f));
+			}
+			break;
+		}
+		default: {                                          /* SFX_RUBBER: a loop, every wave fits whole times so it has no seam */
+			float u = (float)i / (float)n;
+			s = (sinf(TP * 140.0f * u + 2.2f * sinf(TP * 5.0f * u)) * 0.6f
+			   + sinf(TP * 283.0f * u + 1.4f * sinf(TP * 3.0f * u)) * 0.3f
+			   + sinf(TP * 421.0f * u) * 0.14f) * (0.75f + 0.25f * sinf(TP * 7.0f * u));
+			break;
+		}
+		}
+		if (id != SFX_RUBBER) {
+			s *= fminf(1.0f, (float)i / 20.0f);              /* no click at the start */
+			if (i > n - 64) s *= (float)(n - i) / 64.0f;     /* ... or at the end */
+		}
+		o[i] = s;
+	}
+}
+
+static void sfx_init(void)
+{
+	if (g_sfx.ok || !dsp_acquire()) return;
+	int total = 0;
+	for (int i = 0; i < SFX_N; i++) { g_sfx.off[i] = total; total += k_sfxLen[i]; }
+	g_sfx.mem = (s16 *)linearAlloc(sizeof(s16) * (size_t)total);
+	if (!g_sfx.mem) return;
+	static float tmp[11000];
+	for (int id = 0; id < SFX_N; id++) {
+		int n = k_sfxLen[id];
+		sfx_gen(id, tmp, n);
+		float peak = 0.001f;
+		for (int i = 0; i < n; i++) if (fabsf(tmp[i]) > peak) peak = fabsf(tmp[i]);
+		float k = k_sfxGain[id] * 0.9f * 32767.0f / peak;
+		for (int i = 0; i < n; i++) g_sfx.mem[g_sfx.off[id] + i] = (s16)clampf(tmp[i] * k, -32767.0f, 32767.0f);
+	}
+	DSP_FlushDataCache(g_sfx.mem, (u32)(sizeof(s16) * (size_t)total));
+	float mix[12];
+	memset(mix, 0, sizeof(mix));
+	mix[0] = mix[1] = 1.0f;
+	for (int v = 0; v <= SFX_VOICES; v++) {
+		int ch = (v < SFX_VOICES) ? SFX_CH0 + v : SFX_LOOP_CH;
+		ndspChnReset(ch);
+		ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
+		ndspChnSetRate(ch, (float)SFX_RATE);
+		ndspChnSetFormat(ch, NDSP_FORMAT_MONO_PCM16);
+		ndspChnSetMix(ch, mix);
+		ndspChnSetPaused(ch, false);
+	}
+	g_sfx.ok = true;
+}
+
+static void sfx_shutdown(void)
+{
+	if (g_sfx.ok) {
+		for (int v = 0; v < SFX_VOICES; v++) ndspChnWaveBufClear(SFX_CH0 + v);
+		ndspChnWaveBufClear(SFX_LOOP_CH);
+	}
+	if (g_sfx.mem) linearFree(g_sfx.mem);
+	memset(&g_sfx, 0, sizeof(g_sfx));
+	if (g_dsp == 1) { ndspExit(); g_dsp = 0; }
+}
+
+/* loudness left / right for a sound at pos (NULL = it is yours: full volume, centred) */
+static bool sfx_mix_for(const V3 *pos, float vol, float *l, float *r)
+{
+	vol = clampf(vol * SFX_VOLUME, 0.0f, 1.0f);
+	if (pos) {
+		const Actor *me = &g_act[0];
+		V3 d = v3sub(*pos, me->pos);
+		float dist = v3len(d);
+		vol *= 1.0f - 0.95f * clampf((dist - 4.0f) / 22.0f, 0.0f, 1.0f);
+		float pan = 0.0f;
+		if (dist > 1.0f) pan = v3dot(v3mul(d, 1.0f / dist), v3(cosf(me->yaw), 0.0f, -sinf(me->yaw)));
+		*l = vol * (pan > 0.0f ? 1.0f - 0.6f * pan : 1.0f);
+		*r = vol * (pan < 0.0f ? 1.0f + 0.6f * pan : 1.0f);
+	} else {
+		*l = *r = vol;
+	}
+	return fmaxf(*l, *r) > 0.02f;
+}
+
+static void sfx_play(int id, const V3 *pos, float vol, float pitch)
+{
+	if (!g_sfx.ok || id < 0 || id >= SFX_N) return;
+	u64 now = osGetTime();
+	if (now - g_sfx.lastMs[id] < (u64)k_sfxGap[id]) return;
+	float l, r;
+	if (!sfx_mix_for(pos, vol, &l, &r)) return;
+	g_sfx.lastMs[id] = now;
+	int v = -1;
+	for (int k = 0; k < SFX_VOICES; k++) {                          /* a channel that is not busy, else take over the oldest */
+		int c = (g_sfx.next + k) % SFX_VOICES;
+		int st = g_sfx.wb[c].status;
+		if (st != NDSP_WBUF_QUEUED && st != NDSP_WBUF_PLAYING) { v = c; break; }
+	}
+	if (v < 0) v = g_sfx.next;
+	g_sfx.next = (v + 1) % SFX_VOICES;
+	int ch = SFX_CH0 + v;
+	ndspChnWaveBufClear(ch);
+	float mix[12];
+	memset(mix, 0, sizeof(mix));
+	mix[0] = l; mix[1] = r;
+	ndspChnSetMix(ch, mix);
+	ndspChnSetRate(ch, (float)SFX_RATE * pitch);
+	ndspChnSetPaused(ch, false);
+	ndspWaveBuf *wb = &g_sfx.wb[v];
+	memset(wb, 0, sizeof(*wb));
+	wb->data_pcm16 = g_sfx.mem + g_sfx.off[id];
+	wb->nsamples = (u32)k_sfxLen[id];
+	ndspChnWaveBufAdd(ch, wb);
+}
+
+/* what is the nearest thing a ball of radius r at p touches?  Returns the SFX_ hit sound of its surface, or -1 */
+static int sfx_surface_at(V3 p, float r)
+{
+	const short *lst; int ln = grid_list(p, &lst);
+	int best = -1;
+	float bestDepth = -1e9f;
+	for (int li = 0; li < ln; li++) {
+		const Solid *s = &g_solids[lst[li]];
+		V3 dc = v3sub(p, s->c);
+		float rr = s->br + r;
+		if (v3dot(dc, dc) > rr * rr) continue;
+		V3 q = rotx_inv(dc, s->cs, s->sn);
+		const float h[3] = { s->h.x, s->h.y, s->h.z }, qa[3] = { q.x, q.y, q.z };
+		float d[3], d2 = 0.0f;
+		for (int a = 0; a < 3; a++) {
+			d[a] = qa[a] - clampf(qa[a], -h[a], h[a]);
+			d2 += d[a] * d[a];
+		}
+		if (d2 > r * r) continue;
+		int ax = 0;
+		float sg = 1.0f, depth;
+		if (d2 > 1e-10f) {                                      /* outside the box: the face the ball is nearest to */
+			for (int a = 1; a < 3; a++) if (fabsf(d[a]) > fabsf(d[ax])) ax = a;
+			sg = d[ax] < 0.0f ? -1.0f : 1.0f;
+			depth = r - sqrtf(d2);
+		} else {                                                /* centre inside the box: the face it is closest to leaving through */
+			float bd = 1e9f;
+			for (int a = 0; a < 3; a++) if (h[a] - fabsf(qa[a]) < bd) { bd = h[a] - fabsf(qa[a]); ax = a; }
+			sg = qa[ax] < 0.0f ? -1.0f : 1.0f;
+			depth = r + bd;
+		}
+		if (depth > bestDepth) {
+			bestDepth = depth;
+			int tex = face_tex(s, ax, sg > 0.0f ? 1 : -1);
+			best = (tex == T_CARPET) ? SFX_CARPET : (tex == T_CONC ? SFX_CONC : SFX_WALL);
+		}
+	}
+	return best;
+}
+
+/* play the hit sound of whatever is at p.  who = 0: it is your own sound (not positional) */
+static void sfx_hit_at(V3 p, float r, float vol, int who)
+{
+	if (!g_sfx.ok) return;
+	int id = sfx_surface_at(p, r);
+	if (id < 0) return;
+	sfx_play(id, who == 0 ? NULL : &p, vol, 0.92f + 0.16f * frand01());
+}
+
+static void sfx_hand_hit(int e, V3 p, float vin)               /* a hand has just touched something at speed vin (m/s) */
+{
+	if (vin < (e == 0 ? 0.5f : 1.2f)) return;
+	float vol = clampf(0.30f + vin * 0.10f, 0.30f, 1.0f);
+	if (e != 0) vol *= 0.5f;
+	sfx_hit_at(p, HAND_R + 0.07f, vol, e);
+}
+
+static void sfx_body_impact(const Actor *a, float spd)        /* a body hit something hard (a landing, a wall, a throw) */
+{
+	bool self = (a == &g_act[0]);
+	float vol = clampf(0.25f + spd * 0.09f, 0.25f, 1.0f);
+	if (!self) vol *= 0.8f;
+	sfx_play(SFX_THUD, self ? NULL : &a->pos, vol, 0.9f + 0.2f * frand01());
+	sfx_hit_at(a->pos, BODY_R + 0.08f, vol * 0.7f, self ? 0 : 1);
+}
+
+/* once per rendered frame: the rubber squeak follows how stretched the most stretched person is */
+static void sfx_stretch_apply(bool active)
+{
+	if (!g_sfx.ok) return;
+	float amt = active ? g_sfxStretchAmt : 0.0f;
+	float target = (amt > 0.02f) ? 0.25f + 0.75f * amt : 0.0f;
+	g_sfx.loopVol += (target - g_sfx.loopVol) * 0.3f;
+	g_sfx.loopAmt += (amt - g_sfx.loopAmt) * 0.2f;
+	if (!g_sfx.loopOn) {
+		if (target <= 0.0f) return;
+		ndspChnWaveBufClear(SFX_LOOP_CH);
+		memset(&g_sfx.loopWb, 0, sizeof(g_sfx.loopWb));
+		g_sfx.loopWb.data_pcm16 = g_sfx.mem + g_sfx.off[SFX_RUBBER];
+		g_sfx.loopWb.nsamples = (u32)k_sfxLen[SFX_RUBBER];
+		g_sfx.loopWb.looping = true;
+		ndspChnWaveBufAdd(SFX_LOOP_CH, &g_sfx.loopWb);
+		g_sfx.loopOn = true;
+		g_sfx.loopL = g_sfx.loopR = -1.0f;                       /* force the first volume update */
+	}
+	if (target <= 0.0f && g_sfx.loopVol < 0.03f) {                  /* faded out: stop */
+		ndspChnWaveBufClear(SFX_LOOP_CH);
+		g_sfx.loopOn = false;
+		g_sfx.loopVol = 0.0f;
+		g_sfx.loopAmt = 0.0f;
+		return;
+	}
+	ndspChnSetRate(SFX_LOOP_CH, (float)SFX_RATE * (0.70f + 0.95f * g_sfx.loopAmt));   /* the more stretched, the higher */
+	float l, r;
+	sfx_mix_for(&g_sfxStretchPos, g_sfx.loopVol, &l, &r);
+	if (fabsf(l - g_sfx.loopL) > 0.01f || fabsf(r - g_sfx.loopR) > 0.01f) {
+		float mix[12];
+		memset(mix, 0, sizeof(mix));
+		mix[0] = l; mix[1] = r;
+		ndspChnSetMix(SFX_LOOP_CH, mix);
+		g_sfx.loopL = l; g_sfx.loopR = r;
+	}
+}
+
 /* ---- holding and ripping ---- */
 static void release_hand(Actor *m, int h)
 {
@@ -2531,6 +2854,7 @@ static void rip_actor(int vi, int by, V3 away)
 {
 	Actor *v = &g_act[vi];
 	if (!v->alive) return;
+	sfx_play(SFX_SPLAT, vi == 0 ? NULL : &v->pos, 1.0f, 0.95f + 0.10f * frand01());
 	{                                       /* the body tears in two: each half stays in one of the monster's hands for a moment */
 		const Actor *m = &g_act[by];
 		V3 ha = m->hand[0].H, hb = m->hand[1].H;
@@ -2641,6 +2965,7 @@ static void end_flight(Actor *a)
 static void body_collide(Actor *a, bool friction)
 {
 	bool onSurface = false;
+	float hardest = 0.0f;
 	const float bounce = (a->fly > 0.0f) ? 1.0f + THROW_BOUNCE : 1.0f;   /* thrown = bouncy ball */
 	for (int it = 0; it < 4; it++) {
 		bool any = false;
@@ -2650,7 +2975,7 @@ static void body_collide(Actor *a, bool friction)
 			if (sphere_vs_solid(&g_solids[lst[li]], a->pos, BODY_R, &n, &pen)) {
 				a->pos = v3add(a->pos, v3mul(n, pen));
 				float vn = v3dot(a->vel, n);
-				if (vn < 0.0f) a->vel = v3sub(a->vel, v3mul(n, vn * bounce));
+				if (vn < 0.0f) { if (-vn > hardest) hardest = -vn; a->vel = v3sub(a->vel, v3mul(n, vn * bounce)); }
 				if (n.y > 0.6f) onSurface = true;    /* standing / lying on something */
 				any = true;
 			}
@@ -2658,6 +2983,7 @@ static void body_collide(Actor *a, bool friction)
 		if (!any) break;
 	}
 	a->ground = onSurface;
+	if (hardest > SFX_BODY_MIN) sfx_body_impact(a, hardest);
 	if (a->fly > 0.0f && onSurface && a->fly < THROW_FLY_T - 0.25f && v3len(a->vel) < 2.0f)
 		end_flight(a);                              /* came to rest on the floor */
 	if (onSurface && friction) {                    /* ground friction: once per frame */
@@ -2767,6 +3093,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 				resolve_sphere(&hd->H, HAND_R, NULL);
 				hd->contact = false;
 			}
+			if (hd->contact && !hd->wasContact) sfx_hand_hit(e, hd->H, -v3dot(hd->vrel, n));
 			if (e == 0 && hd->contact && !hd->wasContact) {        /* hard-slap vignette */
 				float vin = -v3dot(hd->vrel, n);
 				if (vin > 3.5f) g_slap = fmaxf(g_slap, clampf(0.25f + (vin - 3.5f) / 9.0f, 0.25f, 1.0f));
@@ -3381,6 +3708,8 @@ typedef struct {
 	V3    curOff[2];            /* smoothed hand offsets                          */
 	float yaw, pitch, tRecv;
 	int   holdsMe;              /* bit0 / bit1: its left / right hand holds ME    */
+	V3    prevH[2];             /* hand positions last step (for hit sounds) */
+	bool  touch[2], hInit;
 } NetRemote;
 
 static NetRemote g_nr[NUM_ACTORS];          /* index = local actor slot (0 = you, unused) */
@@ -3513,7 +3842,7 @@ static void net_begin_round(int round, int monId, int seed, int aliveM)
 		a->reach = ARM_REACH;
 		a->aspeed = 1.0f;
 		if (e == 0) g_spawnNode = node;
-		else { g_nr[e].fresh = true; g_nr[e].have = false; g_nr[e].holdsMe = 0; }
+		else { g_nr[e].fresh = true; g_nr[e].have = false; g_nr[e].holdsMe = 0; g_nr[e].hInit = false; }
 	}
 	g_partRound = g_act[0].alive;
 }
@@ -3582,6 +3911,15 @@ static void net_remote_step(int e)
 	a->vel = r->vel;
 	for (int h = 0; h < 2; h++) a->hand[h].H = v3add(a->pos, r->curOff[h]);
 	for (int h = 0; h < 2; h++) a->hand[h].elbow = arm_elbow(a, h, shoulder_pos(a, h), a->hand[h].H);
+	for (int h = 0; h < 2; h++) {                       /* hit sounds for their hands (their own 3DS does the physics, so we just look) */
+		V3 H = a->hand[h].H;
+		bool touching = sfx_surface_at(H, HAND_R + 0.07f) >= 0;
+		float spd = r->hInit ? v3len(v3sub(H, r->prevH[h])) / DT : 0.0f;
+		if (touching && !r->touch[h] && a->holder < 0) sfx_hand_hit(e, H, spd);
+		r->touch[h] = touching;
+		r->prevH[h] = H;
+	}
+	r->hInit = true;
 }
 
 /* you are held by another player's monster: follow its hands (what the monster's own game does to its victims) */
@@ -3774,7 +4112,7 @@ static void voice_start(void)
 		g_vc.micBuf = NULL;
 	}
 
-	if (R_SUCCEEDED(ndspInit())) {
+	if (dsp_acquire()) {
 		g_vc.dspUp = true;
 		g_vc.mem = (s16 *)linearAlloc(sizeof(s16) * VC_SPK * VC_RING * VC_FRAME);
 		if (g_vc.mem) {
@@ -3807,7 +4145,6 @@ static void voice_stop(void)
 	free(g_vc.micBuf);
 	if (g_vc.dspUp) {
 		for (int s = 0; s < VC_SPK; s++) if (g_vc.outOK) ndspChnWaveBufClear(s);
-		ndspExit();
 	}
 	if (g_vc.mem) linearFree(g_vc.mem);
 	memset(&g_vc, 0, sizeof(g_vc));
@@ -4116,6 +4453,16 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		actor_step(e, &gi, dy, dp);
 	}
 	if (g_online) net_follow_holder();                                  /* held by another player's monster */
+	{                                                  /* the most stretched held person drives the rubber squeak */
+		float amt = 0.0f;
+		for (int e = 0; e < NUM_ACTORS; e++) {
+			const Actor *a = &g_act[e];
+			if (!a->alive || a->holder < 0 || a->stretch < 1.04f) continue;
+			float t = clampf((a->stretch - 1.04f) / 1.6f, 0.0f, 1.0f);
+			if (t > amt) { amt = t; g_sfxStretchPos = a->pos; }
+		}
+		g_sfxStretchAmt = amt;
+	}
 	gibs_update();
 	halves_update();
 	if (g_online) net_round_tick(); else round_update();
@@ -5956,6 +6303,7 @@ int main(int argc, char **argv)
 		load_game();
 		apply_console_mode();
 		srand((unsigned)osGetTime());
+		sfx_init();                                /* build the sound effects */
 		server_load();                             /* remembered server name (online) */
 		net_reset();
 		g_scene = SC_MENU;                         /* the game itself starts from the ONLINE / OFFLINE menu */
@@ -6030,6 +6378,7 @@ int main(int argc, char **argv)
 			menu_frame(down);
 		}
 
+		sfx_stretch_apply(g_scene == SC_GAME && !(g_paused && !g_online));      /* rubber squeak follows the stretch (silent in menus / offline pause) */
 		if (g_vc.on && !(g_online && g_scene == SC_GAME)) voice_stop();      /* left the online game: microphone + speakers off */
 
 		/* settings auto-save (debounced so rapid taps make one write) */
@@ -6053,6 +6402,7 @@ int main(int argc, char **argv)
 	if (g_saveDirty) save_game();
 	nt_shutdown();
 	voice_stop();
+	sfx_shutdown();
 	HIDUSER_DisableGyroscope();
 #ifdef HAVE_IRRST
 	if (g_irrstOn) irrstExit();
