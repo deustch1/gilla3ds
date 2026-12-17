@@ -12,7 +12,7 @@ endif
 DEVKITARM ?= $(DEVKITPRO)/devkitARM
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITARM)/bin:$(PATH)
 
-TARGET   := gorilla3ds
+TARGET   := gilla3ds
 BUILD    := build
 SOURCES  := source
 CTRULIB  := $(DEVKITPRO)/libctru
@@ -62,7 +62,7 @@ $(TARGET).elf: $(OBJS)
 
 # Optional icon/title file (ignored if smdhtool or the default icon is missing)
 $(TARGET).smdh:
-	-smdhtool --create "Gorilla Tag 3DS" "Gorilla Tag style movement prototype" "Homebrew" $(CTRULIB)/default_icon.png $@
+	-smdhtool --create "GILLA 3DS" "GILLA VR port for the Nintendo 3DS" "Homebrew" $(CTRULIB)/default_icon.png $@
 
 $(TARGET).3dsx: $(TARGET).elf $(TARGET).smdh
 	3dsxtool $< $@ $(if $(wildcard $(TARGET).smdh),--smdh=$(TARGET).smdh,)
