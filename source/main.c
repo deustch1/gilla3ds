@@ -32,6 +32,12 @@
  *    the hangout.  When the round is over everybody is back in the hangout.  If the connection fails, the old ONLINE /
  *    OFFLINE menu is shown (OFFLINE = the game against 5 bots, no hangout).
  *
+ *  COINS + SHOP  (offline and online)
+ *    Win a round (runner OR monster) = COINS_ROUND_WIN coins.  Every person you rip apart as the monster = COINS_KILL coins.
+ *    Coins are saved on the SD card (sdmc:/gt3ds_wallet.bin).  In the HANGOUT, walk onto the mat in front of the SHOP counter
+ *    and press B: the camera swings round to show your gorilla, pick HATS or FACE items, A (or a second tap) buys / wears them.
+ *    What you wear is sent inside your pose (spare byte 7), so everybody online sees it.  The server needs no change.
+ *
  *  VOICE CHAT  (online only, like Gorilla Tag: just talk)
  *    The microphone is open all the time (nothing is sent while you are quiet).  Tap the green MIC button in the
  *    top bar of the bottom screen (or MUTE MIC in the pause menu) to mute / unmute.  Voices are positional: people
@@ -1922,6 +1928,7 @@ static void build_lobby(void)
 	add_solid(T_CONC, -1, -1, 6.3f, 0.45f, -1.6f, 0.35f, 0.45f, 0.35f, 0, 1.5f);                         /* two display stands */
 	add_solid(T_CONC, -1, -1, 6.3f, 0.45f,  1.6f, 0.35f, 0.45f, 0.35f, 0, 1.5f);
 	add_sign("SHOP", v3(7.36f, 4.1f, 0.0f), v3(0, 0, 1), 0.8f, 1.0f, 0.86f, 0.25f);
+	add_solid(T_RUG, T_RUG, T_RUG, 7.2f, 0.02f, 0.0f, 1.4f, 0.02f, 3.4f, 0, 2.0f);                        /* the shop mat: stand here and press B */
 
 	/* the portal to the monster game: a doorway in the north wall with a mat in front of it */
 	add_solid(T_WOOD, -1, -1, PORTAL_X - 1.7f, 1.5f, -11.65f, 0.25f, 1.5f, 0.3f, 0, 2.0f);
@@ -2502,6 +2509,7 @@ typedef struct {
 	float reach, aspeed;          /* arm length / arm speed multipliers          */
 	bool  alive, monster, injured, ground;   /* ground: touching a floor-like surface this frame */
 	int   skin;
+	int   hat, face;              /* cosmetics worn (0 = none)                  */
 	int   holder;                 /* monster actor holding me, or -1             */
 	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
 	float stretch;                /* body stretch while it is pulled apart between two hands (1 = normal) */
@@ -2537,6 +2545,159 @@ static void set_msg(const char *s, int frames)
 {
 	snprintf(g_msg, sizeof(g_msg), "%s", s);
 	g_msgTimer = frames;
+}
+
+/* ---------------------------------------------------------------------------
+ *  COINS + COSMETICS.  Coins are earned by winning rounds and by ripping people apart, and spent in the hangout shop.
+ *  What you own and wear is saved in its own small file on the SD card.
+ * ------------------------------------------------------------------------- */
+#define COINS_ROUND_WIN   10         /* coins for every round you win (runner or monster)  */
+#define COINS_KILL        10         /* coins for every person you rip apart as the monster */
+#define WALLET_PATH       "sdmc:/gt3ds_wallet.bin"
+#define WAL_MAGIC         0x4C415747u
+#define WAL_WORDS         7          /* magic, version, coins, owned, hat, face, check */
+
+enum { CS_HAT, CS_FACE, CS_SLOTS };
+#define COS_PER_SLOT 5
+#define NUM_COS      (CS_SLOTS * COS_PER_SLOT)
+
+typedef struct { const char *name; int price; const char *desc; } CosDef;
+/* id = slot * COS_PER_SLOT + (index - 1).  A worn index of 0 means nothing. */
+static const CosDef k_cos[NUM_COS] = {
+	{ "TOP HAT",      60,  "A FANCY BLACK TOP HAT" },
+	{ "PARTY HAT",    30,  "STRIPY PARTY CONE WITH A POM" },
+	{ "CROWN",        150, "A SHINY GOLD CROWN" },
+	{ "BEANIE",       40,  "A COSY RED WOOLLY BEANIE" },
+	{ "COWBOY HAT",   80,  "YEEHAW" },
+	{ "SUNGLASSES",   40,  "TOO COOL FOR THE BACKROOMS" },
+	{ "PINK SHADES",  60,  "ROSE TINTED GLASSES" },
+	{ "CLOWN NOSE",   30,  "HONK HONK" },
+	{ "MUSTACHE",     45,  "A VERY DISTINGUISHED MUSTACHE" },
+	{ "EYE PATCH",    50,  "ARRR" }
+};
+static const char *k_cosTab[CS_SLOTS] = { "HATS", "FACE" };
+
+static struct { u32 coins, owned; int hat, face; } g_wal;
+static bool  g_walDirty = false;
+static int   g_walDelay = 0;
+static float g_coinPop = 0.0f;       /* "+10 COINS" flash on the HUD */
+static int   g_coinPopN = 0;
+
+static bool g_shopOpen = false;      /* the shop screen is open (hangout only) */
+static int  g_shopTab = 0, g_shopSel = 0;     /* selected tab, selected row (0 = take it off, 1..5 = items) */
+static char g_shopMsg[40] = "";
+static int  g_shopMsgT = 0;
+static bool g_mirror = false;        /* the camera looks at your own gorilla (shop): draw yourself like everybody else */
+
+static bool cos_owned(int id) { return id >= 0 && id < NUM_COS && ((g_wal.owned >> id) & 1u) != 0; }
+static int  cos_id(int slot, int idx) { return slot * COS_PER_SLOT + idx - 1; }
+static int *wal_slot(int slot) { return slot == CS_HAT ? &g_wal.hat : &g_wal.face; }
+
+static void wallet_add(int n)
+{
+	if (n <= 0) return;
+	u32 c = g_wal.coins + (u32)n;
+	g_wal.coins = c > 999999u ? 999999u : c;
+	g_walDirty = true;
+	g_walDelay = 30;
+	g_coinPopN = (g_coinPop > 0.0f) ? g_coinPopN + n : n;
+	g_coinPop = 3.0f;
+}
+
+static void wallet_save(void)
+{
+	u32 s[WAL_WORDS];
+	memset(s, 0, sizeof(s));
+	s[0] = WAL_MAGIC;
+	s[1] = 1u;
+	s[2] = g_wal.coins;
+	s[3] = g_wal.owned;
+	s[4] = (u32)g_wal.hat;
+	s[5] = (u32)g_wal.face;
+	s[WAL_WORDS - 1] = save_check(s, WAL_WORDS - 1);
+	g_walDirty = false;
+	FILE *f = fopen(WALLET_PATH, "wb");
+	if (!f) return;
+	fwrite(s, sizeof(s), 1, f);
+	fclose(f);
+}
+
+static void wallet_load(void)
+{
+	memset(&g_wal, 0, sizeof(g_wal));
+	FILE *f = fopen(WALLET_PATH, "rb");
+	if (!f) return;
+	u32 s[WAL_WORDS];
+	memset(s, 0, sizeof(s));
+	size_t n = fread(s, 1, sizeof(s), f);
+	fclose(f);
+	if (n != sizeof(s) || s[0] != WAL_MAGIC || s[1] != 1u || s[WAL_WORDS - 1] != save_check(s, WAL_WORDS - 1)) return;
+	g_wal.coins = s[2] > 999999u ? 999999u : s[2];
+	g_wal.owned = s[3] & ((1u << NUM_COS) - 1u);
+	g_wal.hat = (int)s[4];
+	g_wal.face = (int)s[5];
+	if (g_wal.hat < 0 || g_wal.hat > COS_PER_SLOT || (g_wal.hat && !cos_owned(cos_id(CS_HAT, g_wal.hat)))) g_wal.hat = 0;
+	if (g_wal.face < 0 || g_wal.face > COS_PER_SLOT || (g_wal.face && !cos_owned(cos_id(CS_FACE, g_wal.face)))) g_wal.face = 0;
+}
+
+/* standing on the mat in front of the shop counter (hangout, online) */
+static bool shop_in_zone(void)
+{
+	if (!(g_online && g_zone == 1 && g_scene == SC_GAME)) return false;
+	const Actor *me = &g_act[0];
+	return me->alive && me->pos.x > 5.8f && me->pos.x < 8.5f && fabsf(me->pos.z) < 3.6f && me->pos.y < 2.5f;
+}
+
+static void shop_say(const char *s)
+{
+	snprintf(g_shopMsg, sizeof(g_shopMsg), "%s", s);
+	g_shopMsgT = 100;
+}
+
+static void shop_set_tab(int t)
+{
+	g_shopTab = t;
+	g_shopSel = *wal_slot(t);          /* start on what you wear now */
+}
+
+static void shop_open(void)
+{
+	g_shopOpen = true;
+	g_shopMsgT = 0;
+	shop_set_tab(CS_HAT);
+}
+
+static void shop_act(void)             /* A / second tap on a row: buy it, wear it or take it off */
+{
+	int *worn = wal_slot(g_shopTab);
+	if (g_shopSel == 0) {
+		*worn = 0;
+		shop_say("TOOK IT OFF");
+	} else {
+		int id = cos_id(g_shopTab, g_shopSel);
+		if (cos_owned(id)) {
+			if (*worn == g_shopSel) { *worn = 0; shop_say("TOOK IT OFF"); }
+			else { *worn = g_shopSel; shop_say("NOW WEARING IT"); }
+		} else if (g_wal.coins >= (u32)k_cos[id].price) {
+			g_wal.coins -= (u32)k_cos[id].price;
+			g_wal.owned |= 1u << id;
+			*worn = g_shopSel;
+			shop_say("BOUGHT IT! NOW WEARING IT");
+		} else {
+			shop_say("NOT ENOUGH COINS");
+		}
+	}
+	g_walDirty = true;
+	g_walDelay = 30;
+}
+
+/* what your own gorilla wears: your choice, or (in the shop) the row you are looking at */
+static void cos_self_apply(void)
+{
+	int hat = g_wal.hat, face = g_wal.face;
+	if (g_shopOpen) { if (g_shopTab == CS_HAT) hat = g_shopSel; else face = g_shopSel; }
+	g_act[0].hat = hat;
+	g_act[0].face = face;
 }
 
 static V3 shoulder_pos(const Actor *a, int h)
@@ -3368,6 +3529,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 				V3 away = v3norm(v3sub(v->pos, a->pos));
 				rip_actor(vi, e, away);
 				if (g_online && e == 0) net_send_rip(vi);
+				if (e == 0) wallet_add(COINS_KILL);
 				a->stun = 0.8f;
 			}
 		} else {
@@ -3841,6 +4003,8 @@ static void start_round(void)
 		a->alive = true;
 		a->monster = (e == g_monster);
 		a->skin = (e == 0) ? g_set.furSkin : (g_set.furSkin + e) % 6;
+		a->hat = (e == 0 || (rand() & 1)) ? 0 : 1 + rand() % COS_PER_SLOT;
+		a->face = (e == 0 || (rand() & 1)) ? 0 : 1 + rand() % COS_PER_SLOT;
 		a->yaw = (e == 0) ? keepYaw : frand01() * 6.28f;
 		a->pitch = (e == 0) ? keepPitch : 0.0f;
 		a->goal = nodeOf[e];
@@ -3860,7 +4024,7 @@ static void end_round(bool monsterWon)
 	g_phaseT = ROUND_END_T;
 	if (g_online && !g_partRound) { set_msg("ROUND OVER", 300); return; }     /* you only watched this one */
 	bool youWin = g_act[0].monster ? monsterWon : (g_act[0].alive && !monsterWon);
-	if (youWin) g_wins++; else g_losses++;
+	if (youWin) { g_wins++; wallet_add(COINS_ROUND_WIN); } else g_losses++;
 	set_msg(youWin ? "YOU WIN THE ROUND!" : "YOU LOSE THE ROUND", 300);
 }
 
@@ -4061,6 +4225,10 @@ static void net_apply_pose(int s, const u8 *p)
 	Actor *a = &g_act[s];
 	NetRemote *r = &g_nr[s];
 	a->skin = p[1] % 6;
+	a->hat = p[7] & 15;
+	a->face = (p[7] >> 4) & 15;
+	if (a->hat > COS_PER_SLOT) a->hat = 0;
+	if (a->face > COS_PER_SLOT) a->face = 0;
 	a->reach = fmaxf(0.5f, (float)p[2] * 0.01f);
 	a->hand[0].grabbed = (p[0] & 1) != 0;
 	a->hand[1].grabbed = (p[0] & 2) != 0;
@@ -4178,6 +4346,7 @@ static void net_send_my_pose(void)
 	p[3] = (u8)hid[0];
 	p[4] = (u8)hid[1];
 	p[5] = 0; p[6] = 50;
+	p[7] = (u8)((g_wal.hat & 15) | ((g_wal.face & 15) << 4));      /* what I wear (spare pose byte) */
 	if (hid[0] != 255 && hid[0] == hid[1]) {                  /* both hands on one victim: share the stretch + tear */
 		const Actor *v = &g_act[a->hand[0].held];
 		p[5] = (u8)clampf(v->tear * 255.0f + 0.5f, 0.0f, 255.0f);
@@ -4704,6 +4873,7 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		g_shake = fmaxf(g_shake, 0.1f + 0.4f * g_act[0].tear);
 	}
 	g_slap = fmaxf(0.0f, g_slap - 3.0f * DT);
+	if (g_coinPop > 0.0f) g_coinPop -= DT;
 	if (!(g_act[0].alive && g_act[0].holder >= 0) && g_act[0].alive) g_hurt = fmaxf(0.0f, g_hurt - 0.9f * DT);
 	g_shake = fmaxf(0.0f, g_shake - 2.5f * DT);
 	if (g_msgTimer > 0) g_msgTimer--;
@@ -4993,12 +5163,41 @@ static void voice_hud(VBuf *b)
 /* ---------------------------------------------------------------------------
  *  Top-screen HUD
  * ------------------------------------------------------------------------- */
+/* top screen while the shop is open: the camera shows your gorilla, this is the text on top */
+static void shop_hud_build(VBuf *b)
+{
+	char buf[96];
+	vb_text_c(b, 200, 6, 3, "COSMETICS SHOP", C_YELLOW, true);
+	snprintf(buf, sizeof(buf), "YOU HAVE %u COINS", (unsigned)g_wal.coins);
+	vb_text_c(b, 200, 34, 2, buf, C_WHITE, true);
+	if (g_shopMsgT > 0) vb_text_c(b, 200, 58, 2, g_shopMsg, C_GREEN, true);
+	const int worn = (g_shopTab == CS_HAT) ? g_wal.hat : g_wal.face;
+	if (g_shopSel == 0) {
+		vb_text_c(b, 200, 172, 2, "NOTHING", C_WHITE, true);
+		vb_text_c(b, 200, 194, 1, "NO ITEM IN THIS SLOT", C_GREY, true);
+		vb_text_c(b, 200, 208, 1, worn ? "PRESS A TO TAKE OFF WHAT YOU WEAR" : "YOU WEAR NOTHING HERE", C_CREAM, true);
+	} else {
+		int id = cos_id(g_shopTab, g_shopSel);
+		const CosDef *cd = &k_cos[id];
+		vb_text_c(b, 200, 172, 2, cd->name, C_WHITE, true);
+		vb_text_c(b, 200, 194, 1, cd->desc, C_GREY, true);
+		if (cos_owned(id)) {
+			vb_text_c(b, 200, 208, 1, worn == g_shopSel ? "YOU WEAR THIS - PRESS A TO TAKE IT OFF" : "YOU OWN THIS - PRESS A TO WEAR IT", C_GREEN, true);
+		} else {
+			snprintf(buf, sizeof(buf), "PRICE %d COINS - PRESS A TO BUY", cd->price);
+			vb_text_c(b, 200, 208, 1, buf, g_wal.coins >= (u32)cd->price ? C_YELLOW : C_RED, true);
+		}
+	}
+	vb_text_c(b, 200, 226, 1, "D-PAD OR TOUCH   B: CLOSE", C_GREY, true);
+}
+
 static void hud_build(void)
 {
 	VBuf *b = &g_hudB;
 	vb_init(b, g_hudStart, HUD_VERTS);
 	const Actor *me = &g_act[0];
 	bool dead = !me->alive;
+	if (g_shopOpen) { shop_hud_build(b); vb_flush(b, g_hudStart); return; }
 	int secs = (int)ceilf(g_phaseT);
 	if (secs < 0) secs = 0;
 	char buf[64];
@@ -5019,6 +5218,12 @@ static void hud_build(void)
 		vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 8, 2, buf, C_CREAM);
 		snprintf(buf, sizeof(buf), "ROUND %d", g_round);
 		vb_text_sh(b, 8, 28, 1, buf, C_GREY);
+	}
+	snprintf(buf, sizeof(buf), "COINS %u", (unsigned)g_wal.coins);                    /* your coins */
+	vb_text_sh(b, 8, hang ? 28 : 38, 1, buf, C_YELLOW);
+	if (g_coinPop > 0.0f) {                                                            /* "+10 COINS" after a win or a kill */
+		snprintf(buf, sizeof(buf), "+%d COINS", g_coinPopN);
+		vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 26, 2, buf, C_YELLOW);
 	}
 	snprintf(buf, sizeof(buf), "%d FPS Q%d", (int)(g_fps + 0.5f), g_quality);      /* Q0 = full detail, Q2 = the game lowered detail to keep up */
 	vb_text_sh(b, 392.0f - (float)text_w(buf, 1), 230, 1, buf, g_fps < 50.0f ? C_YELLOW : C_GREY);
@@ -5055,6 +5260,11 @@ static void hud_build(void)
 		} else {
 			vb_text_c(b, 200, 78, 1, "WALK INTO THE PORTAL TO PLAY MONSTER TAG", C_GREY, true);
 		}
+	}
+
+	if (hang && shop_in_zone()) {                                /* standing at the shop counter */
+		vb_text_c(b, 200, 104, 2, "B: OPEN THE SHOP", C_YELLOW, true);
+		vb_text_c(b, 200, 124, 1, "SPEND YOUR COINS ON HATS AND FACE ITEMS", C_CREAM, true);
 	}
 
 	/* you died */
@@ -5493,7 +5703,7 @@ static void return_to_menu(const char *note)
 	g_phase = PH_INTERMISSION;
 	g_msgTimer = 0;
 	g_scene = SC_MENU;
-	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_touchOwner = 0;
+	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_touchOwner = 0; g_shopOpen = false;
 	snprintf(g_menuNote, sizeof(g_menuNote), "%s", note ? note : "");
 }
 
@@ -5786,6 +5996,100 @@ static void pause_ui_build(void)
 }
 
 /* ---------------------------------------------------------------------------
+ *  THE SHOP (bottom screen).  Tabs HATS / FACE, six rows each: row 0 takes the item off, rows 1..5 are the items.
+ * ------------------------------------------------------------------------- */
+#define SHOP_TAB_Y    38
+#define SHOP_TAB_H    24
+#define SHOP_ROW_Y0   66
+#define SHOP_ROW_STEP 26
+
+static void shop_close(void)
+{
+	g_shopOpen = false;
+	g_touchOwner = 0;
+}
+
+static void shop_frame(u32 down)
+{
+	touchPosition tp;
+	tp.px = 0; tp.py = 0;
+	bool tap = (down & KEY_TOUCH) != 0;
+	if (tap) hidTouchRead(&tp);
+	bool act = false;
+	if (g_shopMsgT > 0) g_shopMsgT--;
+	if (down & KEY_B) { shop_close(); return; }
+	if (down & KEY_DUP)   g_shopSel = (g_shopSel + COS_PER_SLOT) % (COS_PER_SLOT + 1);
+	if (down & KEY_DDOWN) g_shopSel = (g_shopSel + 1) % (COS_PER_SLOT + 1);
+	if (down & (KEY_DLEFT | KEY_DRIGHT)) shop_set_tab(1 - g_shopTab);
+	if (down & KEY_A) act = true;
+	if (tap) {
+		if (hit(tp.px, tp.py, 222, 4, 92, 26)) { shop_close(); return; }
+		else if (tp.py >= SHOP_TAB_Y && tp.py < SHOP_TAB_Y + SHOP_TAB_H + 2) {
+			int t = tp.px < 160 ? 0 : 1;
+			if (t != g_shopTab) shop_set_tab(t);
+		} else if (tp.py >= SHOP_ROW_Y0) {
+			int row = (tp.py - SHOP_ROW_Y0) / SHOP_ROW_STEP;
+			if (row >= 0 && row <= COS_PER_SLOT) {
+				if (row == g_shopSel) act = true; else g_shopSel = row;      /* first tap selects (you see it on your gorilla), second tap buys / wears */
+			}
+		}
+	}
+	if (act) shop_act();
+}
+
+static void shop_ui_build(void)
+{
+	VBuf *b = &g_uiB;
+	vb_init(b, g_uiStart, UI_VERTS);
+	char buf[64];
+	const Col dark = { 0.05f, 0.04f, 0.02f, 1.0f };
+	const Col gold = { 0.85f, 0.65f, 0.10f, 1.0f };
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	vb_text(b, 8, 10, 2, "SHOP", C_YELLOW);
+	vb_rect(b, 84, 9, 16, 16, C_YELLOW);
+	vb_rect(b, 87, 12, 10, 10, gold);
+	snprintf(buf, sizeof(buf), "%u", (unsigned)g_wal.coins);
+	vb_text(b, 106, 10, 2, buf, C_WHITE);
+	vb_rect(b, 222, 4, 92, 24, C_YELLOW);
+	vb_text_c(b, 268, 8, 2, "CLOSE", dark, false);
+
+	for (int t = 0; t < CS_SLOTS; t++) {
+		float x = 6.0f + (float)t * 158.0f;
+		bool sel = (t == g_shopTab);
+		vb_rect(b, x, SHOP_TAB_Y, 150, SHOP_TAB_H, sel ? C_YELLOW : C_PANEL);
+		vb_text_c(b, x + 75.0f, SHOP_TAB_Y + 5, 2, k_cosTab[t], sel ? dark : C_GREY, false);
+	}
+
+	const int worn = (g_shopTab == CS_HAT) ? g_wal.hat : g_wal.face;
+	for (int i = 0; i <= COS_PER_SLOT; i++) {
+		float y = (float)(SHOP_ROW_Y0 + i * SHOP_ROW_STEP);
+		bool sel = (i == g_shopSel);
+		if (sel) vb_rect(b, 5, y - 1, 310, 26, C_YELLOW);
+		vb_rect(b, 6, y, 308, 24, sel ? C_PANEL2 : C_PANEL);
+		int id = i ? cos_id(g_shopTab, i) : -1;
+		vb_text(b, 14, y + 5, 2, i ? k_cos[id].name : "NOTHING", C_CREAM);
+		const char *st = NULL;
+		Col sc = C_CREAM;
+		if (i == 0) { if (worn == 0) { st = "WORN"; sc = C_GREEN; } }
+		else if (worn == i) { st = "WORN"; sc = C_GREEN; }
+		else if (cos_owned(id)) { st = "OWNED"; sc = C_CREAM; }
+		if (st) {
+			vb_text(b, 306.0f - (float)text_w(st, 2), y + 5, 2, st, sc);
+		} else if (i > 0) {
+			snprintf(buf, sizeof(buf), "%d", k_cos[id].price);
+			float w = (float)text_w(buf, 2);
+			vb_text(b, 306.0f - w, y + 5, 2, buf, g_wal.coins >= (u32)k_cos[id].price ? C_GREEN : C_RED);
+			vb_rect(b, 306.0f - w - 18.0f, y + 6, 12, 12, C_YELLOW);
+			vb_rect(b, 306.0f - w - 16.0f, y + 8, 8, 8, gold);
+		}
+	}
+	vb_text(b, 6, 224, 1, "D-PAD OR TAP   A OR TAP TWICE: BUY / WEAR", C_GREY);
+	vb_text(b, 6, 232, 1, g_shopMsgT > 0 ? g_shopMsg : "B: CLOSE", g_shopMsgT > 0 ? C_YELLOW : C_GREY);
+	vb_flush(b, g_uiStart);
+}
+
+/* ---------------------------------------------------------------------------
  *  Input
  * ------------------------------------------------------------------------- */
 static float g_selHold = 0.0f;
@@ -5840,7 +6144,10 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 		if (g_selHold >= 1.5f && !g_selFired && g_calStage == 0) { start_calibration(); g_selFired = true; }
 	} else { g_selHold = 0.0f; g_selFired = false; }
 
-	if (down & KEY_B) reset_player();
+	if (down & KEY_B) {
+		if (shop_in_zone()) { shop_open(); g_touchOwner = 0; }     /* at the shop counter, B opens the shop */
+		else reset_player();
+	}
 	if (down & KEY_Y) {                         /* MANUAL <-> AUTO-RESET arms */
 		if (walk_style()) {
 			set_msg("ARM MODE: ARM PUSH ONLY", 90);
@@ -6233,9 +6540,109 @@ static void actor_pose(const Actor *a, int e, Pose *pz)
 	}
 }
 
+/* ---- cosmetics: hats and face items are built from a few boxes and ellipsoids in the head's own frame ---- */
+typedef struct { const M4 *vp; V3 hc, r, uh, fh, sc; float k; int lod; } HeadCtx;
+#define CT(R, G, B) ((const float[4]){ (R), (G), (B), 1.0f })
+
+static void cx_ell(const HeadCtx *c, float x, float y, float z, float hx, float hy, float hz, const float *tint)
+{
+	draw_ell(c->vp, head_pt(c->hc, c->r, c->uh, c->fh, c->sc, c->k, x, y, z), c->r, c->uh, c->fh,
+			 hx * c->k * c->sc.x, hy * c->k * c->sc.y, hz * c->k * c->sc.z, c->lod, T_WHITE, tint);
+}
+
+static void cx_box(const HeadCtx *c, float x, float y, float z, float hx, float hy, float hz, const float *tint)
+{
+	V3 p = head_pt(c->hc, c->r, c->uh, c->fh, c->sc, c->k, x, y, z);
+	M4 m = m4_basis(v3mul(c->r, 2.0f * hx * c->k * c->sc.x), v3mul(c->uh, 2.0f * hy * c->k * c->sc.y),
+					v3mul(c->fh, 2.0f * hz * c->k * c->sc.z), p);
+	draw_cube(c->vp, &m, T_WHITE, tint);
+}
+
+static void cx_glasses(const HeadCtx *c, const float *lens, const float *frame, float lx, float ly)
+{
+	for (int s = -1; s <= 1; s += 2) {
+		float fs = (float)s;
+		cx_ell(c, fs * 0.050f, 0.016f, 0.144f, lx + 0.006f, ly + 0.006f, 0.012f, frame);      /* rim */
+		cx_ell(c, fs * 0.050f, 0.016f, 0.150f, lx, ly, 0.014f, lens);                          /* lens */
+		cx_box(c, fs * 0.100f, 0.022f, 0.070f, 0.004f, 0.006f, 0.066f, frame);                 /* arm over the ear */
+	}
+	cx_box(c, 0.0f, 0.024f, 0.152f, 0.012f, 0.006f, 0.008f, frame);                           /* bridge */
+}
+
+static void draw_cosmetics(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, int tier, int hat, int face)
+{
+	HeadCtx c = { vp, hc, r, uh, fh, sc, k, tier == 0 ? 1 : 2 };
+	switch (hat) {
+	case 1:                                                       /* TOP HAT */
+		cx_ell(&c, 0.0f, 0.110f, -0.010f, 0.175f, 0.012f, 0.175f, CT(0.07f, 0.07f, 0.08f));
+		cx_box(&c, 0.0f, 0.207f, -0.010f, 0.100f, 0.085f, 0.100f, CT(0.07f, 0.07f, 0.08f));
+		cx_box(&c, 0.0f, 0.145f, -0.010f, 0.103f, 0.016f, 0.103f, CT(0.75f, 0.10f, 0.12f));
+		break;
+	case 2: {                                                     /* PARTY HAT: a stack of shrinking stripes */
+		static const float ys[4] = { 0.115f, 0.170f, 0.225f, 0.280f };
+		static const float rr[4] = { 0.100f, 0.078f, 0.055f, 0.032f };
+		static const float hh[4] = { 0.035f, 0.045f, 0.045f, 0.045f };
+		for (int i = 0; i < 4; i++)
+			cx_ell(&c, 0.0f, ys[i], -0.005f, rr[i], hh[i], rr[i], (i & 1) ? CT(0.20f, 0.85f, 0.90f) : CT(0.95f, 0.25f, 0.65f));
+		cx_ell(&c, 0.0f, 0.335f, -0.005f, 0.028f, 0.028f, 0.028f, CT(1.00f, 0.90f, 0.20f));
+		break;
+	}
+	case 3: {                                                     /* CROWN */
+		static const int sx[8] = { -1, 0, 1, 1, 1, 0, -1, -1 };
+		static const int sz[8] = { -1, -1, -1, 0, 1, 1, 1, 0 };
+		const float *gold = CT(1.00f, 0.80f, 0.15f);
+		cx_box(&c, 0.0f, 0.118f, 0.0f, 0.103f, 0.030f, 0.103f, gold);
+		for (int i = 0; i < 8; i++) {
+			float hy = (sx[i] && sz[i]) ? 0.040f : 0.056f;
+			cx_box(&c, (float)sx[i] * 0.090f, 0.148f + hy, (float)sz[i] * 0.090f, 0.016f, hy, 0.016f, gold);
+		}
+		cx_ell(&c, 0.0f, 0.118f, 0.106f, 0.017f, 0.017f, 0.012f, CT(0.90f, 0.05f, 0.10f));
+		break;
+	}
+	case 4:                                                       /* BEANIE */
+		cx_ell(&c, 0.0f, 0.075f, -0.020f, 0.158f, 0.115f, 0.152f, CT(0.85f, 0.15f, 0.15f));
+		cx_ell(&c, 0.0f, 0.040f, -0.020f, 0.162f, 0.030f, 0.156f, CT(0.95f, 0.95f, 0.95f));
+		cx_ell(&c, 0.0f, 0.195f, -0.020f, 0.040f, 0.040f, 0.040f, CT(0.95f, 0.95f, 0.95f));
+		break;
+	case 5:                                                       /* COWBOY HAT */
+		cx_ell(&c, 0.0f, 0.100f, 0.0f, 0.235f, 0.012f, 0.215f, CT(0.50f, 0.32f, 0.14f));
+		cx_ell(&c, 0.0f, 0.160f, -0.005f, 0.113f, 0.085f, 0.113f, CT(0.55f, 0.35f, 0.15f));
+		cx_ell(&c, 0.0f, 0.125f, -0.005f, 0.117f, 0.014f, 0.117f, CT(0.20f, 0.12f, 0.06f));
+		break;
+	default: break;
+	}
+	if (tier > 1) return;                                         /* far away: only the hat */
+	switch (face) {
+	case 1:                                                       /* SUNGLASSES */
+		cx_glasses(&c, CT(0.03f, 0.03f, 0.04f), CT(0.06f, 0.06f, 0.07f), 0.043f, 0.034f);
+		break;
+	case 2:                                                       /* PINK SHADES */
+		cx_glasses(&c, CT(0.95f, 0.25f, 0.50f), CT(0.60f, 0.05f, 0.25f), 0.043f, 0.036f);
+		break;
+	case 3:                                                       /* CLOWN NOSE */
+		cx_ell(&c, 0.0f, -0.030f, 0.196f, 0.038f, 0.038f, 0.036f, CT(0.95f, 0.10f, 0.10f));
+		cx_ell(&c, -0.012f, -0.016f, 0.226f, 0.010f, 0.008f, 0.006f, CT(1.00f, 0.75f, 0.75f));
+		break;
+	case 4:                                                       /* MUSTACHE */
+		for (int s = -1; s <= 1; s += 2) {
+			cx_ell(&c, (float)s * 0.030f, -0.066f, 0.182f, 0.040f, 0.014f, 0.017f, CT(0.22f, 0.12f, 0.06f));
+			cx_ell(&c, (float)s * 0.068f, -0.056f, 0.168f, 0.018f, 0.016f, 0.014f, CT(0.22f, 0.12f, 0.06f));
+		}
+		break;
+	case 5:                                                       /* EYE PATCH (over the left eye) */
+		cx_ell(&c, -0.0465f, 0.014f, 0.150f, 0.040f, 0.036f, 0.012f, CT(0.03f, 0.03f, 0.04f));
+		draw_limb(vp, head_pt(hc, r, uh, fh, sc, k, -0.0465f, 0.040f, 0.148f), head_pt(hc, r, uh, fh, sc, k, 0.105f, 0.085f, 0.070f),
+				  0.012f * k, T_WHITE, CT(0.03f, 0.03f, 0.04f));
+		draw_limb(vp, head_pt(hc, r, uh, fh, sc, k, -0.0465f, 0.000f, 0.148f), head_pt(hc, r, uh, fh, sc, k, -0.112f, 0.030f, 0.095f),
+				  0.012f * k, T_WHITE, CT(0.03f, 0.03f, 0.04f));
+		break;
+	default: break;
+	}
+}
+
 /* Head, brow ridge, ears and the painted face.  hc = head centre, r / uh / fh = head axes, sc = stretch, k = size.
  * tier 0 = everything, 1 = no brow, 2 = just the head. */
-static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, int tier, bool monster, int fur)
+static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, int tier, bool monster, int fur, int hat, int face)
 {
 	static const float browTint[4] = { 0.50f, 0.45f, 0.42f, 1.0f };       /* the brow is the fur, just darker */
 	draw_ell(vp, hc, r, uh, fh, 0.145f * k * sc.x, 0.155f * k * sc.y, 0.150f * k * sc.z, tier, fur, k_white);
@@ -6248,6 +6655,7 @@ static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, i
 		M4 mvp = m4_mul(vp, &m);
 		draw_range(&mvp, monster ? T_FACE_M : T_FACE, g_faceStart, g_faceCount, k_white);
 	}
+	if (hat || face) draw_cosmetics(vp, hc, r, uh, fh, sc, k, tier, hat, face);
 }
 
 /* The player model (same for you, the bots and the monster): a squat gorilla with a barrel chest and
@@ -6263,7 +6671,7 @@ static void draw_actor(const M4 *vp, int e)
 {
 	const Actor *a = &g_act[e];
 	if (!a->alive) return;
-	const bool self = (e == 0);
+	const bool self = (e == 0) && !g_mirror;
 	const int fur = T_FUR0 + a->skin;
 	const float k = a->monster ? 1.25f : 1.0f;          /* the monster is bigger                */
 	const float kb = self ? 1.0f : k;                   /* ... except for your own body          */
@@ -6284,7 +6692,7 @@ static void draw_actor(const M4 *vp, int e)
 		const float pp = clampf(a->pitch, -0.6f, 0.6f), cp = cosf(pp), sp = sinf(pp);
 		const V3 fh = v3add(v3mul(pz.f, cp), v3mul(pz.up, sp));       /* the head looks up / down with the player */
 		const V3 uh = v3add(v3mul(pz.up, cp), v3mul(pz.f, -sp));
-		draw_head(vp, pose_pt(&pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f), pz.r, uh, fh, pz.sc, k, tier, a->monster, fur);
+		draw_head(vp, pose_pt(&pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f), pz.r, uh, fh, pz.sc, k, tier, a->monster, fur, a->hat, a->face);
 	}
 
 	/* arms and fists */
@@ -6308,7 +6716,7 @@ static void draw_actor_overlay(const M4 *vp, int e)
 {
 	const Actor *a = &g_act[e];
 	if (!a->alive) return;
-	const bool self = (e == 0);
+	const bool self = (e == 0) && !g_mirror;
 	const float k = a->monster ? 1.25f : 1.0f;
 	const float kb = self ? 1.0f : k;
 	const int tier = self ? 0 : lod_at(a->pos, 0);
@@ -6355,7 +6763,7 @@ static void draw_half(const M4 *vp, const Half *h)
 		draw_ell(vp, h->p, r, up, f, 0.29f * sc, 0.19f * sc, 0.19f * sc, tier == 0 ? 1 : 2, fur, k_white);
 		draw_ell(vp, v3sub(h->p, v3mul(up, 0.175f * sc)), r, up, f, 0.13f * sc, 0.03f * sc, 0.11f * sc, 2, T_WHITE, wound);
 		V3 hc = v3add(v3add(h->p, v3mul(up, 0.34f * sc)), v3mul(f, 0.09f * sc));
-		draw_head(vp, hc, r, up, f, v3(sc, sc, sc), 1.0f, tier, false, fur);
+		draw_head(vp, hc, r, up, f, v3(sc, sc, sc), 1.0f, tier, false, fur, 0, 0);
 	} else {
 		draw_ell(vp, h->p, r, up, f, 0.25f * sc, 0.12f * sc, 0.22f * sc, tier == 0 ? 1 : 2, fur, k_white);
 		draw_ell(vp, v3add(h->p, v3mul(up, 0.105f * sc)), r, up, f, 0.14f * sc, 0.03f * sc, 0.12f * sc, 2, T_WHITE, wound);
@@ -6385,10 +6793,29 @@ static void menu_camera(void)
 	g_camPitch = 0.04f;
 }
 
+/* the shop: the camera swings round in front of your gorilla (and moves in if a wall is in the way) */
+static void shop_camera(void)
+{
+	const Actor *me = &g_act[0];
+	V3 look = v3add(me->pos, v3(0.0f, 0.20f, 0.0f));
+	V3 dir = yaw_rot(v3(0, 0, 1), me->yaw + 1.2f * sinf(g_time * 0.7f));
+	V3 eye = look;
+	for (float dist = 1.5f; dist >= 0.55f; dist -= 0.15f) {
+		eye = v3add(look, v3add(v3mul(dir, dist), v3(0.0f, 0.08f, 0.0f)));
+		if (los(look, eye)) break;
+	}
+	resolve_sphere(&eye, 0.2f, NULL);
+	V3 d = v3sub(look, eye);
+	g_camEye = eye;
+	g_camYaw = atan2f(-d.x, -d.z);
+	g_camPitch = atan2f(d.y, sqrtf(d.x * d.x + d.z * d.z));
+}
+
 /* your camera, or (after you were ripped apart) a chase view of the monster */
 static void update_camera(void)
 {
 	const Actor *me = &g_act[0];
+	if (g_shopOpen && me->alive) { shop_camera(); return; }
 	if (me->alive) {
 		g_camEye = v3(me->pos.x, me->pos.y + EYE_UP, me->pos.z);
 		g_camYaw = me->yaw;
@@ -6555,6 +6982,7 @@ int main(int argc, char **argv)
 		               GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 
 		load_game();
+		wallet_load();
 		apply_console_mode();
 		srand((unsigned)osGetTime());
 		sfx_init();                                /* build the sound effects */
@@ -6589,7 +7017,7 @@ int main(int argc, char **argv)
 #endif
 		if (down & KEY_START) {
 			if (ok && g_scene == SC_GAME) {            /* START in a game = pause menu (START again = resume) */
-				g_paused = !g_paused;
+				if (g_shopOpen) g_shopOpen = false; else g_paused = !g_paused;      /* START closes the shop first */
 				g_infoOpen = false;
 				g_pauseSel = 0;
 				g_touchOwner = 0;
@@ -6607,12 +7035,13 @@ int main(int argc, char **argv)
 		process_gyro(raw, &dyaw, &dpitch);
 
 		if (g_scene == SC_GAME) {
-			if (g_paused) pause_frame(down);           /* the pause menu: resume / net info / main menu / quit */
+			if (g_shopOpen && !(g_online && g_zone == 1)) g_shopOpen = false;      /* the shop only exists in the hangout */
+			if (g_paused) pause_frame(down); else if (g_shopOpen) shop_frame(down);           /* the pause menu: resume / net info / main menu / quit */
 			if (g_quit) break;
 			if (g_scene == SC_GAME) {                  /* (not if we just went back to the main menu) */
 				GameInput in;
 				float dpadYaw = 0.0f, dpadPitch = 0.0f;
-				if (g_paused) {                        /* paused: you stand still, nothing you press reaches the game */
+				if (g_paused || g_shopOpen) {                        /* paused: you stand still, nothing you press reaches the game */
 					memset(&in, 0, sizeof(in));
 					dyaw = 0.0f;
 					dpitch = 0.0f;
@@ -6622,7 +7051,7 @@ int main(int argc, char **argv)
 					read_input(&in, &dpadYaw, &dpadPitch, down, held);
 				}
 				if (g_online) net_pump();              /* what the server told us since last frame */
-				if (!g_paused || g_online)             /* offline the whole world stops; online it has to keep going */
+				if (!(g_paused || g_shopOpen) || g_online)             /* offline the whole world stops; online it has to keep going */
 					for (int st = 0; st < steps; st++) /* snap-turns only happen once, smooth turning every step */
 						update_game(&in, dyaw + g_stickYaw + ((st == 0 || g_set.dpadMode == DPAD_SMOOTH) ? dpadYaw : 0.0f), dpitch + dpadPitch + g_stickPitch);
 				if (g_online) { net_frame(clampf(realDt, 0.0f, 0.1f)); online_watch(); }
@@ -6638,7 +7067,10 @@ int main(int argc, char **argv)
 
 		/* settings auto-save (debounced so rapid taps make one write) */
 		if (g_saveDirty && --g_saveDelay <= 0) save_game();
+		if (g_walDirty && --g_walDelay <= 0) wallet_save();          /* coins / cosmetics */
 
+		g_mirror = (g_scene == SC_GAME && g_shopOpen);
+		if (g_scene == SC_GAME) cos_self_apply();
 		if (g_scene == SC_GAME) update_camera(); else menu_camera();
 		update_fov();
 		update_view();
@@ -6646,7 +7078,7 @@ int main(int argc, char **argv)
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        /* locks to the 60 Hz refresh */
 		if (g_infoOpen)              { info_hud_build(); info_ui_build(); }      /* NETWORK INFO, on top of everything */
-		else if (g_scene == SC_GAME) { hud_build(); if (g_paused) pause_ui_build(); else ui_build(); }   /* dynamic text, written after the GPU finished the last frame */
+		else if (g_scene == SC_GAME) { hud_build(); if (g_paused) pause_ui_build(); else if (g_shopOpen) shop_ui_build(); else ui_build(); }   /* dynamic text, written after the GPU finished the last frame */
 		else                         { menu_hud_build(); menu_ui_build(); }
 		render_eye(topL, -iod);
 		if (iod > 0.0f) render_eye(topR, iod);
@@ -6655,6 +7087,7 @@ int main(int argc, char **argv)
 	}
 
 	if (g_saveDirty) save_game();
+	if (g_walDirty) wallet_save();
 	nt_shutdown();
 	voice_stop();
 	sfx_shutdown();
