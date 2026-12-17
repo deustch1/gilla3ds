@@ -12,7 +12,7 @@ endif
 DEVKITARM ?= $(DEVKITPRO)/devkitARM
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITARM)/bin:$(PATH)
 
-TARGET   := gilla3ds
+TARGET   := gorilla3ds
 BUILD    := build
 SOURCES  := source
 CTRULIB  := $(DEVKITPRO)/libctru
