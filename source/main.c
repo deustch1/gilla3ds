@@ -513,6 +513,7 @@ static struct {
 	NetOutMsg outq[NT_OUT_N]; int outHead, outTail;
 	NetVoiceMsg vq[NT_VQ_N];  int vqHead, vqTail;      /* voice packets (oldest dropped when full) */
 	u8        pose[NT_OUT_MAX]; int poseLen; bool poseFresh;   /* only the newest pose is ever sent */
+	u8        ball[2][16]; int ballLen[2]; bool ballFresh[2];   /* the two footballs: only the newest state of each is sent */
 	bool      socUp, sslUp, psUp;
 	u32      *socBuf;
 } g_nt;
@@ -603,6 +604,16 @@ static void nt_send_voice(const u8 *d, int len)           /* game -> server, voi
 	m->len = len;
 	memcpy(m->d, d, (size_t)len);
 	g_nt.vqHead = next;
+	LightLock_Unlock(&g_nt.lock);
+}
+
+static void nt_send_ball(int i, const u8 *d, int len)     /* game -> server, football state, newest wins */
+{
+	if (i < 0 || i > 1 || !g_nt.lockInit || g_nt.state != NETS_ONLINE || len <= 0 || len > 16) return;
+	LightLock_Lock(&g_nt.lock);
+	memcpy(g_nt.ball[i], d, (size_t)len);
+	g_nt.ballLen[i] = len;
+	g_nt.ballFresh[i] = true;
 	LightLock_Unlock(&g_nt.lock);
 }
 
@@ -1069,6 +1080,14 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 				n = g_nt.poseLen;
 				memcpy(msg, g_nt.pose, (size_t)n);
 				g_nt.poseFresh = false;
+			} else if (g_nt.ballFresh[0]) {
+				n = g_nt.ballLen[0];
+				memcpy(msg, g_nt.ball[0], (size_t)n);
+				g_nt.ballFresh[0] = false;
+			} else if (g_nt.ballFresh[1]) {
+				n = g_nt.ballLen[1];
+				memcpy(msg, g_nt.ball[1], (size_t)n);
+				g_nt.ballFresh[1] = false;
 			} else if (g_nt.vqHead != g_nt.vqTail) {
 				NetVoiceMsg *m = &g_nt.vq[g_nt.vqTail];
 				n = m->len;
@@ -1212,6 +1231,7 @@ static bool nt_start(const char *host, char *why, size_t whyN)
 	g_nt.inHead = g_nt.inTail = g_nt.outHead = g_nt.outTail = 0;
 	g_nt.vqHead = g_nt.vqTail = 0;
 	g_nt.poseFresh = false;
+	g_nt.ballFresh[0] = g_nt.ballFresh[1] = false;
 	snprintf(g_nt.host, sizeof(g_nt.host), "%s", host);
 	snprintf(g_nt.status, sizeof(g_nt.status), "STARTING...");
 	for (int i = 0; i < 5; i++) g_ntDiag[i][0] = 0;
@@ -3178,6 +3198,146 @@ static void sfx_stretch_apply(bool active)
 	}
 }
 
+/* ---------------------------------------------------------------------------
+ *  FOOTBALLS (hangout only).  Two footballs you can grab (hold grab near one), carry and throw (let go while swinging your arm).
+ *  Whoever grabbed / threw a ball last is its "owner" and sends its position 15x/s while it moves; everybody else's game follows
+ *  those messages and runs the same simple physics in between, so a ball that stops moving costs no network traffic at all.
+ * ------------------------------------------------------------------------- */
+#define NUM_BALLS        2
+#define BALL_R           0.12f      /* collision radius                           */
+#define BALL_GRAB_R      0.42f      /* a hand this close (to the ball centre) can pick it up */
+#define BALL_MAX_SPEED   14.0f      /* fastest possible throw (m/s)               */
+#define BALL_BOUNCE      0.55f
+
+typedef struct {
+	V3    p, v, hv, ax;             /* position, velocity, smoothed hand velocity (throw speed), long axis of the football */
+	bool  held, mine, rheld;        /* I hold it / I am its owner (I send it) / somebody else holds it (follow them) */
+	int   hand;
+	float sendT, rT;
+} Ball;
+static Ball g_ball[NUM_BALLS];
+
+static bool balls_active(void) { return g_online && g_zone == 1 && g_scene == SC_GAME; }
+
+static void ball_home(int i)
+{
+	Ball *b = &g_ball[i];
+	memset(b, 0, sizeof(*b));
+	b->p = v3(i == 0 ? -1.5f : 1.5f, 1.0f, 4.0f);
+	b->ax = v3(1, 0, 0);
+}
+
+static void balls_reset(void)
+{
+	for (int i = 0; i < NUM_BALLS; i++) ball_home(i);
+}
+
+/* is a hand close to a football?  (then the grab button picks the ball up instead of hanging on the floor) */
+static bool ball_near_hand(V3 H)
+{
+	if (!balls_active()) return false;
+	for (int i = 0; i < NUM_BALLS; i++)
+		if (!g_ball[i].rheld && v3len(v3sub(H, g_ball[i].p)) < BALL_GRAB_R * 1.4f) return true;
+	return false;
+}
+
+/* a football flies nose first and lies flat when it rests */
+static void ball_aim(Ball *b, V3 want)
+{
+	float sp = v3len(b->v);
+	V3 t = want;
+	if (sp > 1.5f) t = v3norm(b->v);
+	else { t = v3(t.x, t.y * 0.85f, t.z); }
+	if (v3len(t) < 0.05f) t = b->ax;
+	b->ax = v3norm(v3add(b->ax, v3mul(v3sub(t, b->ax), 0.15f)));
+	if (v3len(b->ax) < 0.05f) b->ax = v3(1, 0, 0);
+}
+
+static void ball_physics(int i)
+{
+	Ball *b = &g_ball[i];
+	b->v.y -= GRAVITY * DT;
+	b->v = v3mul(b->v, 1.0f - 0.08f * DT);
+	b->p = v3add(b->p, v3mul(b->v, DT));
+	float hard = 0.0f;
+	bool ground = false;
+	for (int it = 0; it < 3; it++) {
+		bool any = false;
+		const short *lst; int ln = grid_list(b->p, &lst);
+		for (int li = 0; li < ln; li++) {
+			V3 n; float pen;
+			if (!sphere_vs_solid(&g_solids[lst[li]], b->p, BALL_R, &n, &pen)) continue;
+			b->p = v3add(b->p, v3mul(n, pen));
+			float vn = v3dot(b->v, n);
+			if (vn < 0.0f) {
+				if (-vn > hard) hard = -vn;
+				b->v = v3sub(b->v, v3mul(n, vn * (-vn > 0.6f ? 1.0f + BALL_BOUNCE : 1.0f)));
+			}
+			if (n.y > 0.6f) ground = true;
+			any = true;
+		}
+		if (!any) break;
+	}
+	if (ground) {
+		float f = clampf(1.0f - 1.2f * DT, 0.0f, 1.0f);
+		b->v.x *= f; b->v.z *= f;
+		if (v3len(b->v) < 0.3f) b->v = v3(0, 0, 0);
+	}
+	if (hard > 2.0f) sfx_play(SFX_THUD, &b->p, clampf(0.15f + hard * 0.07f, 0.15f, 0.7f), 1.4f);
+	if (v3len(b->v) > 0.4f) b->sendT = 1.0f;
+	if (b->p.y < -6.0f || fabsf(b->p.x) > 20.0f || fabsf(b->p.z) > 20.0f) { bool m = b->mine; ball_home(i); b->mine = m; b->sendT = 1.0f; }
+}
+
+static void balls_update(const GameInput *in)
+{
+	if (!balls_active()) {
+		for (int i = 0; i < NUM_BALLS; i++) { g_ball[i].held = false; g_ball[i].rheld = false; }
+		return;
+	}
+	const Actor *me = &g_act[0];
+	bool used[2] = { false, false };
+	for (int i = 0; i < NUM_BALLS; i++) if (g_ball[i].held) used[g_ball[i].hand] = true;
+	for (int i = 0; i < NUM_BALLS; i++) {
+		Ball *b = &g_ball[i];
+		if (b->held) {
+			int h = b->hand;
+			bool wants = me->alive && (in->grabA || in->grabH[h]);
+			if (!wants) {                                              /* let go while swinging = THROW */
+				b->held = false;
+				b->mine = true;
+				b->v = v3clamp(v3mul(b->hv, 1.2f), BALL_MAX_SPEED);
+				b->sendT = 1.5f;
+			} else {
+				V3 np = me->hand[h].H;
+				V3 dv = v3mul(v3sub(np, b->p), 1.0f / DT);
+				b->hv = v3add(b->hv, v3mul(v3sub(dv, b->hv), 0.4f));
+				b->p = np;
+				b->v = b->hv;
+				b->sendT = 1.0f;
+				ball_aim(b, yaw_rot(v3(0, 0, 1), me->yaw));
+				continue;
+			}
+		} else if (b->rheld) {                                         /* somebody else carries it: follow their messages */
+			b->rT -= DT;
+			if (b->rT <= 0.0f) b->rheld = false;
+			else { b->p = v3add(b->p, v3mul(b->v, DT)); ball_aim(b, b->ax); continue; }
+		} else {
+			for (int h = 0; h < 2; h++) {
+				if (used[h] || !me->alive || !(in->grabA || in->grabH[h]) || me->hand[h].held >= 0) continue;
+				if (v3len(v3sub(me->hand[h].H, b->p)) >= BALL_GRAB_R) continue;
+				b->held = true; b->hand = h; b->mine = true; b->hv = v3(0, 0, 0); b->v = v3(0, 0, 0);
+				b->p = me->hand[h].H; b->sendT = 1.0f;
+				used[h] = true;
+				break;
+			}
+			if (b->held) continue;
+		}
+		if (b->sendT > 0.0f) b->sendT -= DT;
+		ball_physics(i);
+		ball_aim(b, b->ax);
+	}
+}
+
 /* ---- holding and ripping ---- */
 static void release_hand(Actor *m, int h)
 {
@@ -3487,7 +3647,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 			}
 		}
 		if (!wants || hd->held >= 0) hd->grabbed = false;
-		else if (!hd->grabbed && hd->contact && !in->kin) { hd->grabbed = true; hd->anchor = hd->H; }   /* bots never hang on walls */
+		else if (!hd->grabbed && hd->contact && !in->kin && !(e == 0 && ball_near_hand(hd->H))) { hd->grabbed = true; hd->anchor = hd->H; }   /* bots never hang on walls */
 	}
 
 	/* 3b) Drag what we hold along with the hands.  Holding with BOTH hands and then
@@ -4111,6 +4271,7 @@ static void net_reset(void)
 	memset(&g_net, 0, sizeof(g_net));
 	g_net.myId = -1;
 	g_net.round = -1;
+	balls_reset();
 }
 
 static int net_slot_of(int id)            /* server id -> local actor slot, or -1 */
@@ -4328,6 +4489,39 @@ static void net_send_throw(int slot, V3 v)
 	put_i16(m + 4, v.y, 100.0f);
 	put_i16(m + 6, v.z, 100.0f);
 	nt_send_event(m, 8);
+}
+
+static void net_send_balls(void)
+{
+	if (!balls_active()) return;
+	for (int i = 0; i < NUM_BALLS; i++) {
+		const Ball *b = &g_ball[i];
+		if (!(b->mine && b->sendT > 0.0f)) continue;
+		u8 m[15];
+		m[0] = 'B'; m[1] = (u8)i; m[2] = b->held ? 1 : 0;
+		put_i16(m + 3, b->p.x, 100.0f);  put_i16(m + 5, b->p.y, 100.0f);  put_i16(m + 7, b->p.z, 100.0f);
+		put_i16(m + 9, b->v.x, 100.0f);  put_i16(m + 11, b->v.y, 100.0f); put_i16(m + 13, b->v.z, 100.0f);
+		nt_send_ball(i, m, (int)sizeof(m));
+	}
+}
+
+/* a football state from another player: 'B' sender id flags pos(6) vel(6) */
+static void net_ball_recv(const u8 *m, int len)
+{
+	if (len < 16 || !balls_active()) return;
+	int sender = m[1], id = m[2];
+	if (id >= NUM_BALLS || sender == g_net.myId) return;
+	Ball *b = &g_ball[id];
+	if (b->held) {                                             /* two people grabbed it at once: the lower player number keeps it */
+		if (sender < g_net.myId) b->held = false; else return;
+	}
+	V3 rp = v3(get_i16(m + 4, 100.0f), get_i16(m + 6, 100.0f), get_i16(m + 8, 100.0f));
+	V3 rv = v3(get_i16(m + 10, 100.0f), get_i16(m + 12, 100.0f), get_i16(m + 14, 100.0f));
+	b->mine = false;
+	b->rheld = (m[3] & 1) != 0;
+	b->rT = 0.5f;
+	if (v3len(v3sub(rp, b->p)) > 1.5f) b->p = rp; else b->p = v3add(b->p, v3mul(v3sub(rp, b->p), 0.6f));
+	b->v = rv;
 }
 
 static void net_send_my_pose(void)
@@ -4785,6 +4979,9 @@ static void net_handle(const u8 *m, int len)
 			if (vs > 0) voice_receive(vs, m + 2, len - 2);
 		}
 		break;
+	case 'B':
+		net_ball_recv(m, len);
+		break;
 	case 'p':
 		if (len >= 3 && (u16)(m[1] | (m[2] << 8)) == g_net.pingSeq) {
 			g_net.ping = (int)(osGetTime() - g_net.pingSentAt);
@@ -4808,13 +5005,13 @@ static void net_frame(float dt)
 	voice_frame();
 	if (g_net.holdGrace > 0.0f) g_net.holdGrace -= dt;
 	g_net.sendT -= dt;
-	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); }
+	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); net_send_balls(); }
 	if (g_zone == 1 && g_act[0].alive) {                         /* the portal to the monster game */
 		const Actor *me = &g_act[0];
 		float dx = me->pos.x - PORTAL_X, dz = me->pos.z - PORTAL_Z;
 		bool inside = (dx * dx + dz * dz < PORTAL_RADIUS * PORTAL_RADIUS) && me->pos.y < 3.0f;
 		if (inside && !g_net.portalWas) {                        /* stepping in = join the queue, stepping in again = leave it */
-			if (g_phase != PH_WAIT) set_msg("A ROUND IS RUNNING - TRY AGAIN SOON", 150);
+			if (g_phase != PH_WAIT && g_phase != PH_END) set_msg("A ROUND IS RUNNING - TRY AGAIN SOON", 150);
 			else {
 				u8 jm[2] = { 'G', (u8)(g_net.queued ? 0 : 1) };
 				nt_send_event(jm, 2);
@@ -4855,6 +5052,7 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		actor_step(e, &gi, dy, dp);
 	}
 	if (g_online) net_follow_holder();                                  /* held by another player's monster */
+	balls_update(in);                                                   /* the hangout footballs */
 	{                                                  /* the most stretched held person drives the rubber squeak */
 		float amt = 0.0f;
 		for (int e = 0; e < NUM_ACTORS; e++) {
@@ -5255,7 +5453,7 @@ static void hud_build(void)
 			} else {
 				vb_text_c(b, 200, 78, 1, "IN THE QUEUE - WAITING FOR MORE PLAYERS", C_GREEN, true);
 			}
-		} else if (g_phase != PH_WAIT) {
+		} else if (g_phase != PH_WAIT && g_phase != PH_END) {
 			vb_text_c(b, 200, 78, 1, "A ROUND IS RUNNING - JOIN THE NEXT ONE", C_GREY, true);
 		} else {
 			vb_text_c(b, 200, 78, 1, "WALK INTO THE PORTAL TO PLAY MONSTER TAG", C_GREY, true);
@@ -6770,6 +6968,21 @@ static void draw_half(const M4 *vp, const Half *h)
 	}
 }
 
+/* a football: a brown egg shape with two white stripes */
+static void draw_ball(const M4 *vp, const Ball *b)
+{
+	static const float leather[4] = { 0.50f, 0.26f, 0.10f, 1.0f };
+	static const float stripe[4] = { 0.95f, 0.93f, 0.88f, 1.0f };
+	V3 ay = b->ax;
+	V3 ax = v3cross(v3(0, 1, 0), ay);
+	if (v3len(ax) < 0.1f) ax = v3(1, 0, 0);
+	ax = v3norm(ax);
+	V3 az = v3cross(ay, ax);
+	draw_ell(vp, b->p, ax, ay, az, 0.115f, 0.195f, 0.115f, lod_at(b->p, 0), T_WHITE, leather);
+	for (int s = -1; s <= 1; s += 2)
+		draw_ell(vp, v3add(b->p, v3mul(ay, 0.075f * (float)s)), ax, ay, az, 0.110f, 0.010f, 0.110f, 2, T_WHITE, stripe);
+}
+
 static void draw_gib(const M4 *vp, const Gib *g)
 {
 	static const float tint[4] = { 1.0f, 0.55f, 0.55f, 1.0f };
@@ -6859,6 +7072,7 @@ static void render_scene(void)
 	if (g_quality < 2)
 		for (int i = 0; i < NUM_ACTORS; i++)
 			if (g_act[i].alive && v3len(v3sub(g_act[i].pos, g_camEye)) < 24.0f) draw_shadow(&vp, g_act[i].pos, 0.35f, 0.6f);
+	if (balls_active()) for (int i = 0; i < NUM_BALLS; i++) draw_shadow(&vp, g_ball[i].p, 0.16f, 0.5f);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 
 	/* everybody (including you) + torn-apart pieces */
@@ -6868,6 +7082,7 @@ static void render_scene(void)
 		if (g_gib[i].on && in_view(g_gib[i].p, 0.5f)) draw_gib(&vp, &g_gib[i]);
 	for (int i = 0; i < MAX_HALVES; i++)
 		if (g_half[i].on && in_view(g_half[i].p, 0.9f)) draw_half(&vp, &g_half[i]);
+	if (balls_active()) for (int i = 0; i < NUM_BALLS; i++) if (in_view(g_ball[i].p, 0.4f)) draw_ball(&vp, &g_ball[i]);
 
 	/* colour shells (blended over the fur) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
