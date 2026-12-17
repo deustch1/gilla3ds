@@ -15,7 +15,7 @@
 //  Nothing runs while nobody is playing (a Durable Object sleeps and costs nothing).
 //
 //  Message layout (all binary).  POSE = 36 bytes, see main.c "ONLINE, part 2".
-//    client -> server : 'P' POSE | 'G' 1/0 (join / leave the queue) | 'R' victim | 'H' victim vx vy vz (i16 x100) | 'p' seqLo seqHi | 'V' seq predLo predHi index data...
+//    client -> server : 'P' POSE | 'G' 1/0 (join / leave the queue) | 'R' victim | 'H' victim vx vy vz (i16 x100) | 'p' seqLo seqHi | 'V' seq predLo predHi index data... | 'B' ball flags pos(6) vel(6)
 //    server -> client : 'W' id proto | 'T' snapshot | 'R' victim by | 'H' victim vx vy vz | 'p' seq | 'F' | 'V' sender seq predLo predHi index data...
 //    snapshot 'T'     : [0]'T' [1]phase [2,3]round [4]monster [5]flags(bit0 = monster won)
 //                       [6,7]time left in 1/10 s [8]presentMask [9]aliveMask [10]seed [11]count [12]playMask (queued / in the round)
@@ -145,7 +145,7 @@ export class Room {
         if (b.length === 1 + POSE_LEN) p.pose = b.slice(1);
         break;
       case 0x47:                                           // 'G' walk into the portal: join / leave the queue (only between rounds)
-        if (b.length >= 2 && this.phase === WAIT) {
+        if (b.length >= 2 && (this.phase === WAIT || this.phase === END)) {
           if (b[1]) this.play |= 1 << p.id; else this.play &= ~(1 << p.id);
         }
         break;
@@ -161,6 +161,19 @@ export class Room {
       case 0x70:                                           // 'p' ping: echo
         if (b.length <= 8) { try { p.ws.send(b); } catch (e) {} }
         break;
+      case 0x42: {                                         // 'B' football state: pass it on to everybody else
+        if (b.length !== 15 || b[1] > 1) break;
+        const now = Date.now();
+        if (!p.lastBall) p.lastBall = [0, 0];
+        if (now - p.lastBall[b[1]] < 30) break;            // at most ~30 updates a second per ball
+        p.lastBall[b[1]] = now;
+        const out = new Uint8Array(16);                    // 'B' sender id flags pos(6) vel(6)
+        out[0] = 0x42;
+        out[1] = p.id;
+        out.set(b.subarray(1), 2);
+        for (const s of this.slots) if (s && s !== p) { try { s.ws.send(out); } catch (e) {} }
+        break;
+      }
       case 0x56: {                                         // 'V' voice: hand it to everybody else right away
         if (b.length < 6) break;
         const now = Date.now();
@@ -236,7 +249,11 @@ export class Room {
         break;
       }
       case END:
-        if (now >= this.phaseEnd) { this.play = 0; this.toWait(); }      // everybody goes back to the hangout
+        if (now >= this.phaseEnd) {                                          // stay in the game: the next round starts right away
+          this.play &= this.present;                                        // (people who left are dropped, everybody else stays queued)
+          if (popcount(this.play) >= MIN_PLAYERS) this.startRound(now);
+          else this.toWait();                                               // fewer than 2 left: back to the hangout until more join
+        }
         break;
     }
   }
@@ -273,4 +290,4 @@ export class Room {
     }
     for (const s of this.slots) if (s) { try { s.ws.send(msg); } catch (e) {} }
   }
-    }
+}
