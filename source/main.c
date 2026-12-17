@@ -35,7 +35,7 @@
  *  COINS + SHOP  (offline and online)
  *    Win a round (runner OR monster) = COINS_ROUND_WIN coins.  Every person you rip apart as the monster = COINS_KILL coins.
  *    Coins are saved on the SD card (sdmc:/gt3ds_wallet.bin).  In the HANGOUT, walk onto the mat in front of the SHOP counter
- *    and press B: the camera swings round to show your gorilla, pick HATS or FACE items, A (or a second tap) buys / wears them.
+ *    and press Y: the camera swings round to show your gorilla, pick HATS or FACE items, A (or a second tap) buys / wears them.
  *    What you wear is sent inside your pose (spare byte 7), so everybody online sees it.  The server needs no change.
  *
  *  VOICE CHAT  (online only, like Gorilla Tag: just talk)
@@ -59,9 +59,10 @@
  *    Scheme 2 PAD+TOUCH   : Circle Pad = left hand, touch screen = right hand
  *    Scheme 3 ALT-TOUCH   : touch LEFT half = left hand, RIGHT half = right hand
  *    L / ZL = left hand up / down     R / ZR = right hand up / down
- *    L + ZL together ..... left hand GRABS  (R + ZR together = right hand grabs)
- *    A (hold) ............ both hands grab.  Grab = hang on a surface, or (monster) hold a runner
- *    B ................... respawn (OFFLINE only)      START ... pause menu
+ *    A ................... RIGHT hand grab: press once to grab, press again to let go
+ *    B ................... LEFT hand grab: press once to grab, press again to let go
+ *                          (grab = hang on a surface, pick up a football, or (monster) hold a runner)
+ *    Y ................... toggle arm mode (on the shop mat: open the shop)      START ... pause menu (OFFLINE: RESPAWN is in there)
  *    Touch screen ........ settings menu (in touch schemes tap SETTINGS / CLOSE)
  *
  *  MOVEMENT STYLES   (menu > MOVE tab)
@@ -70,13 +71,13 @@
  *    D-PAD WALK : D-Pad walks, C-Stick / Circle Pad looks.
  *    FAIRNESS   : every walking style is the SAME body the bots use: same top speed (runner / monster), same
  *                 look-speed cap, the same X jump for all, no climbing, no flying, little air control, and the same arm
- *                 reach / arm speed.  R / ZR / A = grab, L / ZL = pull the held person apart.
+ *                 reach / arm speed.  A / B = grab (toggle), L / ZL = pull the held person apart.
  *                 ONLINE: arm reach and arm speed are fixed to 1.0x for everybody.
  *
  *  OLD 3DS (O3DS) MODE   (auto-detected, or force it: menu > INPUT > CONSOLE)
  *    An old 3DS has no C-Stick and no ZL / ZR, so in this mode:
  *    Circle Pad / touch screen aim the hands, L = left hand DOWN, R = right hand DOWN,
- *    arm AUTO-RESET is always on (hands rest at the ready height), A = both hands grab.
+ *    arm AUTO-RESET is always on (hands rest at the ready height), A / B = grab (toggle).
  *    The menu only shows the settings an old 3DS can actually use.
  *
  *  WORLD UNITS: 1.0 = 1 metre.  +Y is up.  Yaw 0 looks toward -Z.
@@ -478,6 +479,8 @@ static char g_menuNote[80] = "";             /* a message shown on the start men
 static bool g_paused = false;                /* the pause menu is open (in a game, online or offline) */
 static bool g_infoOpen = false;              /* the NETWORK INFO screen is open (menu, connect screen or pause menu) */
 static bool g_quit = false;                  /* the pause menu asked to leave the whole game */
+static bool g_grabTog[2];                    /* grab toggles: [0] = left hand (B button), [1] = right hand (A button) */
+static void grab_clear(void) { g_grabTog[0] = g_grabTog[1] = false; }
 static int  g_pauseSel = 0;                  /* highlighted row of the pause menu */
 
 /* ---------------------------------------------------------------------------
@@ -1302,6 +1305,7 @@ enum {
 	T_FACE = T_FUR0 + 6,         /* painted face (transparent around it)   */
 	T_FACE_M,                    /* the monster's face                     */
 	T_WOOD, T_BRICK, T_COUCH, T_RUG,   /* the hangout */
+	T_BLOOD,                     /* blood splat (red, irregular, see-through edge) */
 	NUM_TEX
 };
 
@@ -1430,6 +1434,25 @@ static void gen_rug(void)            /* hangout: blue and cream square rings */
 			if ((d / 8) & 1) { r = 196; g = 176; b = 120; }
 			if (d >= 28) { r = 40; g = 46; b = 96; }
 			g_lin[y * 64 + x] = rgba(r + n, g + n, b + n);
+		}
+}
+
+static void gen_blood(void)          /* 32x32: dark red irregular splat with a few satellite drops */
+{
+	for (int y = 0; y < 32; y++)
+		for (int x = 0; x < 32; x++) {
+			float dx = ((float)x + 0.5f - 16.0f) / 16.0f, dy = ((float)y + 0.5f - 16.0f) / 16.0f;
+			float d = sqrtf(dx * dx + dy * dy), an = atan2f(dy, dx);
+			float edge = 0.58f + 0.17f * sinf(3.0f * an + 1.3f) + 0.10f * sinf(5.0f * an + 0.4f) + 0.07f * sinf(9.0f * an + 2.1f);
+			float a = clampf((edge - d) / 0.14f, 0.0f, 1.0f);
+			for (int k = 0; k < 4; k++) {
+				float sa = 1.1f + 1.7f * (float)k, sx = cosf(sa) * 0.80f, sy = sinf(sa) * 0.80f;
+				float sd = sqrtf((dx - sx) * (dx - sx) + (dy - sy) * (dy - sy));
+				float sr = 0.07f + 0.02f * (float)(k & 1);
+				a = fmaxf(a, clampf((sr - sd) / 0.04f, 0.0f, 1.0f));
+			}
+			int n = noise_i(6);
+			g_lin[y * 32 + x] = rgba_a(120 - (int)(d * 45.0f) + n, 4 + (n > 0 ? n / 2 : 0), 6, (int)(a * 235.0f));
 		}
 }
 
@@ -1680,6 +1703,7 @@ static bool build_textures(void)
 	gen_brick();      ok &= upload_texture(T_BRICK, 64, 64, false);
 	gen_couch();      ok &= upload_texture(T_COUCH, 64, 64, false);
 	gen_rug();        ok &= upload_texture(T_RUG, 64, 64, false);
+	gen_blood();      ok &= upload_texture(T_BLOOD, 32, 32, true);
 	return ok;
 }
 
@@ -2536,6 +2560,7 @@ typedef struct {
 	V3    throwVel;               /* smoothed velocity while being held = what a throw launches with */
 	float heldFor;                /* seconds I have been held                    */
 	float fly;                    /* >0: I was thrown and fly like a ball (seconds left) */
+	float gore;                   /* >0: my hands are covered in blood (seconds left) */
 	/* bot brain */
 	float stun, think, phase, holdT, stuckT, goalAge, nudge, cool, jumpT;
 	int   stuckN, sightT, lastGoal;
@@ -2553,6 +2578,7 @@ static M4    g_proj;
 static float g_time = 0.0f;
 static float g_slap = 0.0f;                /* 1 -> 0, hard-slap vignette    */
 static float g_hurt = 0.0f;                /* 1 -> 0, being torn apart      */
+static float g_splat = 0.0f;              /* 1 -> 0, blood sprayed on the camera (somebody was ripped close to you) */
 static float g_shake = 0.0f;               /* camera shake                  */
 static float g_fovCur = 75.0f;
 static int   g_quality = 0;                /* 0 = full detail .. 2 = lightest.  Drops by itself when the frame rate is low. */
@@ -2682,6 +2708,7 @@ static void shop_set_tab(int t)
 
 static void shop_open(void)
 {
+	grab_clear();
 	g_shopOpen = true;
 	g_shopMsgT = 0;
 	shop_set_tab(CS_HAT);
@@ -2745,7 +2772,7 @@ static V3 shoulder_pos(const Actor *a, int h)
 #define THROW_BOUNCE      0.45f     /* how bouncy walls / floors are in flight     */
 #define THROW_DAZE_T      0.6f      /* bot runners are dazed this long after landing */
 
-typedef struct { V3 p, v; float r, life, ang, spin; int skin, shape; bool on; } Gib;
+typedef struct { V3 p, v; float r, life, ang, spin, tone; int skin, shape; bool on; } Gib;   /* shape: 0 fur ball, 1 arm, 2 meat chunk, 3 bone, 4 organ */
 
 enum { PH_INTERMISSION, PH_RUNNING, PH_END, PH_WAIT };   /* PH_WAIT: online lobby, waiting for 2+ players */
 static Gib   g_gib[MAX_GIBS];
@@ -2757,7 +2784,8 @@ typedef struct {
 	V3    p, v, up, hint, axis;     /* up = from the belly end toward the head end; hint = which way the face looks */
 	float ang, spin, life, hold, r;
 	int   skin, kind, holder, hand; /* kind 0 = head + chest, 1 = belly   */
-	bool  on;
+	float bleed;                    /* seconds it still bleeds */
+	bool  pooled, on;
 } Half;
 static Half  g_half[MAX_HALVES];
 static int   g_phase = PH_INTERMISSION, g_round = 0, g_monster = 0;    /* monster: 0 = you, 1..5 = bots */
@@ -2768,6 +2796,74 @@ static int   g_dbgUnstick = 0;
 static bool  g_partRound = true;           /* online: were you alive when this round began? */
 
 static float frand01(void) { return (float)(rand() & 0x7fff) / 32767.0f; }
+
+/* ---------------------------------------------------------------------------
+ *  GORE: blood droplets that fly, and blood splats / pools that stay on the floor and walls for a while.
+ * ------------------------------------------------------------------------- */
+#define MAX_DROPS   48
+#define MAX_DECALS  56
+typedef struct { V3 p, v; float size, life; bool on; } Drop;
+typedef struct { V3 p, n; float size, maxSize, grow, life, ang, asp; bool on; } Decal;
+static Drop  g_drop[MAX_DROPS];
+static Decal g_decal[MAX_DECALS];
+static int   g_dropNext = 0, g_decalNext = 0;
+static void sfx_play(int id, const V3 *pos, float vol, float pitch);     /* (the sound section is further down) */
+
+static void gore_clear(void)
+{
+	memset(g_drop, 0, sizeof(g_drop));
+	memset(g_decal, 0, sizeof(g_decal));
+	g_dropNext = g_decalNext = 0;
+}
+
+static void spawn_decal(V3 p, V3 n, float size, float maxSize, float grow)
+{
+	Decal *d = &g_decal[g_decalNext];
+	g_decalNext = (g_decalNext + 1) % MAX_DECALS;
+	d->p = p;
+	d->n = (v3len(n) > 0.1f) ? v3norm(n) : v3(0, 1, 0);
+	d->size = size;
+	d->maxSize = fmaxf(maxSize, size);
+	d->grow = grow;
+	d->life = 40.0f;
+	d->ang = frand01() * 6.2832f;
+	d->asp = 0.75f + 0.5f * frand01();
+	d->on = true;
+}
+
+static void spawn_drop(V3 p, V3 v, float size)
+{
+	Drop *d = &g_drop[g_dropNext];
+	g_dropNext = (g_dropNext + 1) % MAX_DROPS;
+	d->p = p; d->v = v; d->size = size; d->life = 1.6f; d->on = true;
+}
+
+static void gore_update(void)
+{
+	for (int i = 0; i < MAX_DECALS; i++) {
+		Decal *d = &g_decal[i];
+		if (!d->on) continue;
+		d->life -= DT;
+		if (d->life <= 0.0f) { d->on = false; continue; }
+		if (d->size < d->maxSize) d->size = fminf(d->maxSize, d->size + d->grow * DT);
+	}
+	for (int i = 0; i < MAX_DROPS; i++) {
+		Drop *d = &g_drop[i];
+		if (!d->on) continue;
+		d->life -= DT;
+		if (d->life <= 0.0f) { d->on = false; continue; }
+		d->v.y -= GRAVITY * DT;
+		d->p = v3add(d->p, v3mul(d->v, DT));
+		const short *lst; int ln = grid_list(d->p, &lst);
+		for (int k = 0; k < ln; k++) {
+			V3 n; float pen;
+			if (!sphere_vs_solid(&g_solids[lst[k]], d->p, 0.03f, &n, &pen)) continue;
+			if (frand01() < 0.65f) spawn_decal(v3sub(d->p, v3mul(n, 0.03f)), n, 0.10f + d->size * 4.0f, 0.0f, 0.0f);
+			d->on = false;
+			break;
+		}
+	}
+}
 
 static int count_runners(void)
 {
@@ -2783,7 +2879,7 @@ static void spawn_gib(V3 p, V3 v, float r, int skin, int shape)
 		if (g->on) continue;
 		g->on = true; g->p = p; g->v = v; g->r = r; g->life = 9.0f;
 		g->ang = frand01() * 6.28f; g->spin = (frand01() - 0.5f) * 12.0f;
-		g->skin = skin; g->shape = shape;
+		g->skin = skin; g->shape = shape; g->tone = frand01();
 		return;
 	}
 }
@@ -2811,7 +2907,19 @@ static void spawn_half(V3 p, V3 up, V3 hint, int skin, int kind, int holder, int
 	h->life = 14.0f; h->hold = HALF_HOLD_T;
 	h->r = (kind == 0) ? 0.30f : 0.22f;
 	h->skin = skin; h->kind = kind; h->holder = holder; h->hand = hand;
+	h->bleed = 7.0f;
 	h->on = true;
+}
+
+/* a half that has just been torn off keeps bleeding from its cut for a few seconds */
+static void half_bleed(const Half *h, float rate)
+{
+	if (h->bleed <= 0.0f || frand01() > rate) return;
+	V3 up = rot_axis(h->up, h->axis, h->ang);
+	V3 w = v3add(h->p, v3mul(up, h->kind == 0 ? -0.17f : 0.105f));
+	V3 out = v3mul(up, h->kind == 0 ? -1.0f : 1.0f);
+	V3 v = v3add(v3mul(h->v, 0.4f), v3add(v3mul(out, 0.6f), v3((frand01() - 0.5f) * 1.2f, frand01() * 0.6f, (frand01() - 0.5f) * 1.2f)));
+	spawn_drop(w, v, 0.02f + 0.015f * frand01());
 }
 
 static void halves_update(void)
@@ -2821,6 +2929,7 @@ static void halves_update(void)
 		if (!h->on) continue;
 		h->life -= DT;
 		if (h->life <= 0.0f) { h->on = false; continue; }
+		if (h->bleed > 0.0f) h->bleed -= DT;
 		if (h->hold > 0.0f) {                                   /* still held up in the monster's hand */
 			h->hold -= DT;
 			V3 target = v3add(g_act[h->holder].hand[h->hand].H, v3mul(h->up, h->kind == 0 ? -0.18f : 0.12f));
@@ -2828,11 +2937,14 @@ static void halves_update(void)
 			h->v = v3clamp(v3mul(v3sub(np, h->p), 1.0f / DT), 12.0f);
 			h->p = np;
 			h->ang += h->spin * 0.3f * DT;
+			half_bleed(h, 0.55f);
 			continue;
 		}
 		h->v.y -= GRAVITY * DT;
 		h->p = v3add(h->p, v3mul(h->v, DT));
 		h->ang += h->spin * DT;
+		bool grounded = false;
+		V3 gn = v3(0, 1, 0);
 		for (int it = 0; it < 2; it++) {
 			const short *lst; int ln = grid_list(h->p, &lst);
 			for (int k = 0; k < ln; k++) {
@@ -2840,26 +2952,56 @@ static void halves_update(void)
 				if (!sphere_vs_solid(&g_solids[lst[k]], h->p, h->r, &n, &pen)) continue;
 				h->p = v3add(h->p, v3mul(n, pen));
 				float vn = v3dot(h->v, n);
-				if (vn < 0.0f) h->v = v3sub(h->v, v3mul(n, 1.30f * vn));
-				if (n.y > 0.6f) { h->v.x *= 0.95f; h->v.z *= 0.95f; h->spin *= 0.94f; }
+				if (vn < 0.0f) {
+					if (-vn > 2.5f) spawn_decal(v3sub(h->p, v3mul(n, h->r)), n, 0.5f, 0.8f, 0.2f);   /* a wet smack */
+					h->v = v3sub(h->v, v3mul(n, 1.30f * vn));
+				}
+				if (n.y > 0.6f) { grounded = true; gn = n; h->v.x *= 0.95f; h->v.z *= 0.95f; h->spin *= 0.94f; }
 			}
+		}
+		half_bleed(h, v3len(h->v) > 1.0f ? 0.35f : 0.06f);
+		if (grounded && !h->pooled && v3len(h->v) < 1.2f) {      /* it has come to rest: a pool of blood slowly spreads under it */
+			h->pooled = true;
+			spawn_decal(v3sub(h->p, v3mul(gn, h->r)), gn, 0.4f, 1.3f, 0.22f);
 		}
 	}
 }
 
-/* a cartoon "torn apart": the cut spills red chunks and the arms fly off (the two halves are separate, see spawn_half) */
+/* torn apart: the cut sprays blood, throws out chunks of meat, organs and bone, and the arms fly off
+ * (the two halves are separate, see spawn_half) */
 static void rip_apart(V3 c, V3 away, int skin)
 {
-	for (int i = 0; i < 9; i++) {
-		V3 v = v3((frand01() - 0.5f) * 4.0f + away.x * 1.5f, 1.5f + frand01() * 3.0f, (frand01() - 0.5f) * 4.0f + away.z * 1.5f);
-		int shape = (i < 2) ? 1 : 2;                              /* 2 arms, 7 red chunks */
+	for (int i = 0; i < 16; i++) {
+		V3 v = v3((frand01() - 0.5f) * 4.5f + away.x * 1.5f, 1.2f + frand01() * 3.2f, (frand01() - 0.5f) * 4.5f + away.z * 1.5f);
 		V3 o = v3((frand01() - 0.5f) * 0.3f, (frand01() - 0.5f) * 0.3f, (frand01() - 0.5f) * 0.3f);
-		spawn_gib(v3add(c, o), v, shape == 1 ? 0.10f : 0.06f + 0.03f * frand01(), skin, shape);
+		int shape;
+		float r;
+		if (i < 2)       { shape = 1; r = 0.10f; }                          /* 2 arms */
+		else if (i < 5)  { shape = 4; r = 0.08f + 0.05f * frand01(); }      /* 3 organs */
+		else if (i < 8)  { shape = 3; r = 0.05f + 0.03f * frand01(); }      /* 3 bone shards */
+		else             { shape = 2; r = 0.04f + 0.05f * frand01(); }      /* 8 chunks of meat */
+		spawn_gib(v3add(c, o), v, r, skin, shape);
 	}
+	for (int i = 0; i < 28; i++) {                                           /* the spray */
+		V3 v = v3add(v3((frand01() - 0.5f) * 7.0f, 0.5f + frand01() * 5.0f, (frand01() - 0.5f) * 7.0f), v3mul(away, 1.0f));
+		V3 o = v3((frand01() - 0.5f) * 0.4f, (frand01() - 0.5f) * 0.4f, (frand01() - 0.5f) * 0.4f);
+		spawn_drop(v3add(c, o), v, 0.02f + 0.02f * frand01());
+	}
+	for (int i = 0; i < 5; i++) {                                            /* splats on the floor around it */
+		float a = frand01() * 6.28f, d = 0.4f + frand01() * 1.5f, gy;
+		V3 q = v3(c.x + cosf(a) * d, c.y, c.z + sinf(a) * d), gn;
+		if (ground_below(q, &gy, &gn)) spawn_decal(v3(q.x, gy, q.z), gn, 0.35f + 0.4f * frand01(), 0.0f, 0.0f);
+	}
+	{
+		float gy; V3 gn;                                                     /* ... and a pool right under it */
+		if (ground_below(c, &gy, &gn)) spawn_decal(v3(c.x, gy, c.z), gn, 0.4f, 1.2f, 0.25f);
+	}
+	if (v3len(v3sub(c, g_act[0].pos)) < 5.0f) g_splat = fmaxf(g_splat, 0.9f);   /* it hits the screen too */
 }
 
 static void gibs_update(void)
 {
+	gore_update();
 	for (int i = 0; i < MAX_GIBS; i++) {
 		Gib *g = &g_gib[i];
 		if (!g->on) continue;
@@ -2868,6 +3010,9 @@ static void gibs_update(void)
 		g->v.y -= GRAVITY * DT;
 		g->p = v3add(g->p, v3mul(g->v, DT));
 		g->ang += g->spin * DT;
+		const bool wet = (g->shape == 2 || g->shape == 4);
+		if (wet && g->life > 2.0f && frand01() < 0.18f && v3len(g->v) > 1.5f)      /* a trail of drops behind it */
+			spawn_drop(g->p, v3mul(g->v, 0.15f), 0.018f + 0.01f * frand01());
 		for (int it = 0; it < 2; it++) {
 			const short *lst; int ln = grid_list(g->p, &lst);
 			for (int k = 0; k < ln; k++) {
@@ -2875,7 +3020,13 @@ static void gibs_update(void)
 				if (!sphere_vs_solid(&g_solids[lst[k]], g->p, g->r, &n, &pen)) continue;
 				g->p = v3add(g->p, v3mul(n, pen));
 				float vn = v3dot(g->v, n);
-				if (vn < 0.0f) g->v = v3sub(g->v, v3mul(n, 1.35f * vn));
+				if (vn < 0.0f) {
+					if (wet && -vn > 1.8f) {                                      /* a wet smack leaves a splat */
+						spawn_decal(v3sub(g->p, v3mul(n, g->r)), n, 0.16f + g->r * 2.5f, 0.0f, 0.0f);
+						if (-vn > 3.2f) sfx_play(4 /* SFX_SPLAT */, &g->p, 0.3f, 1.25f + 0.3f * frand01());
+					}
+					g->v = v3sub(g->v, v3mul(n, 1.35f * vn));
+				}
 				if (n.y > 0.6f) { g->v.x *= 0.96f; g->v.z *= 0.96f; g->spin *= 0.95f; }
 			}
 		}
@@ -3381,6 +3532,7 @@ static void rip_actor(int vi, int by, V3 away)
 		spawn_half(v3sub(ha, v3mul(u, 0.18f)), u, hint, v->skin, 0, by, 0);
 		spawn_half(v3add(hb, v3mul(u, 0.12f)), u, hint, v->skin, 1, by, 1);
 		rip_apart(v3mul(v3add(ha, hb), 0.5f), away, v->skin);
+		g_act[by].gore = 14.0f;                  /* the monster's hands stay bloody for a while */
 	}
 	v->alive = false;
 	v->holder = -1;
@@ -3566,6 +3718,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	}
 	const GameInput *in = &gin;
 	if (a->stun > 0.0f) a->stun -= dt;
+	if (a->gore > 0.0f) a->gore -= dt;
 	if (a->jumpT > 0.0f) a->jumpT -= dt;
 	if (a->holder < 0 && a->stretch != 1.0f) a->stretch += (1.0f - a->stretch) * 0.25f;   /* a body springs back once it is let go */
 	if (a->fly > 0.0f) {                                    /* thrown: flight timer */
@@ -3577,7 +3730,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	 *    changes are ignored and the arm glides to the target (smoothed). */
 	for (int h = 0; h < 2; h++) {
 		Hand *hd = &a->hand[h];
-		if (!in->grabH[h]) {
+		{
 			if (in->useY) {
 				hd->y += clampf(in->yset[h] - hd->y, -yrate * dt, yrate * dt);
 			} else if (autoReset) {
@@ -3684,6 +3837,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 			if (!v->injured && prog >= 0.5f) {
 				v->injured = true;
 				spawn_gib(v3add(v->pos, v3(0, 0.3f, 0)), v3(frand01() * 3.0f - 1.5f, 3.0f, frand01() * 3.0f - 1.5f), 0.07f, v->skin, 2);
+				for (int q = 0; q < 6; q++) spawn_drop(v3add(v->pos, v3(0, 0.2f, 0)), v3((frand01() - 0.5f) * 3.0f, 1.0f + frand01() * 2.0f, (frand01() - 0.5f) * 3.0f), 0.02f);
 			}
 			if (prog >= 1.0f) {
 				V3 away = v3norm(v3sub(v->pos, a->pos));
@@ -4133,10 +4287,11 @@ static void bot_think(int e, GameInput *in, float *dyaw)
 static void start_round(void)
 {
 	g_round++;
+	grab_clear();
 	g_partRound = true;
 	g_quality = 0; g_slowFrames = 0;               /* start every round at full detail; it drops again if the game struggles */
 	g_monster = rand() % NUM_ACTORS;
-	memset(g_gib, 0, sizeof(g_gib));
+	memset(g_gib, 0, sizeof(g_gib)); gore_clear();
 	memset(g_half, 0, sizeof(g_half));
 	g_deadT = 0.0f; g_hurt = 0.0f; g_catcher = -1;
 
@@ -4347,9 +4502,10 @@ static int net_spawn_node(int seed, int id)
 static void net_begin_round(int round, int monId, int seed, int aliveM, bool inGame)
 {
 	g_round = round;
+	grab_clear();
 	g_zone = inGame ? 0 : 1;                       /* round = backrooms, everything else = hangout */
 	g_quality = 0; g_slowFrames = 0;
-	memset(g_gib, 0, sizeof(g_gib));
+	memset(g_gib, 0, sizeof(g_gib)); gore_clear();
 	memset(g_half, 0, sizeof(g_half));
 	g_deadT = 0.0f; g_hurt = 0.0f; g_catcher = -1;
 	g_monster = (monId == 255 || !inGame) ? -1 : net_slot_of(monId);
@@ -5071,13 +5227,14 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		g_shake = fmaxf(g_shake, 0.1f + 0.4f * g_act[0].tear);
 	}
 	g_slap = fmaxf(0.0f, g_slap - 3.0f * DT);
+	g_splat = fmaxf(0.0f, g_splat - 0.5f * DT);
 	if (g_coinPop > 0.0f) g_coinPop -= DT;
 	if (!(g_act[0].alive && g_act[0].holder >= 0) && g_act[0].alive) g_hurt = fmaxf(0.0f, g_hurt - 0.9f * DT);
 	g_shake = fmaxf(0.0f, g_shake - 2.5f * DT);
 	if (g_msgTimer > 0) g_msgTimer--;
 }
 
-static void reset_player(void)       /* B button (offline only: online it would let people teleport) */
+static void reset_player(void)       /* pause menu RESPAWN (offline only: online it would let people teleport) */
 {
 	if (g_online) return;
 	Actor *a = &g_act[0];
@@ -5419,6 +5576,10 @@ static void hud_build(void)
 	}
 	snprintf(buf, sizeof(buf), "COINS %u", (unsigned)g_wal.coins);                    /* your coins */
 	vb_text_sh(b, 8, hang ? 28 : 38, 1, buf, C_YELLOW);
+	if (!dead && (g_grabTog[0] || g_grabTog[1])) {                                    /* which hands are set to grab */
+		snprintf(buf, sizeof(buf), "GRAB ON:%s%s", g_grabTog[0] ? " LEFT" : "", g_grabTog[1] ? " RIGHT" : "");
+		vb_text_sh(b, 8, hang ? 38 : 48, 1, buf, C_YELLOW);
+	}
 	if (g_coinPop > 0.0f) {                                                            /* "+10 COINS" after a win or a kill */
 		snprintf(buf, sizeof(buf), "+%d COINS", g_coinPopN);
 		vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 26, 2, buf, C_YELLOW);
@@ -5461,7 +5622,7 @@ static void hud_build(void)
 	}
 
 	if (hang && shop_in_zone()) {                                /* standing at the shop counter */
-		vb_text_c(b, 200, 104, 2, "B: OPEN THE SHOP", C_YELLOW, true);
+		vb_text_c(b, 200, 104, 2, "Y: OPEN THE SHOP", C_YELLOW, true);
 		vb_text_c(b, 200, 124, 1, "SPEND YOUR COINS ON HATS AND FACE ITEMS", C_CREAM, true);
 	}
 
@@ -5504,10 +5665,10 @@ static void hud_build(void)
 		if (vi >= 0) {
 			bool both = (me->hand[0].held == vi && me->hand[1].held == vi);
 			if (walk_style()) {
-				vb_text_c(b, 200, 178, 2, both ? "HOLD L TO PULL APART + RIP" : "HOLD R TO GRAB BOTH HANDS", C_CREAM, true);
+				vb_text_c(b, 200, 178, 2, both ? "HOLD L TO PULL APART + RIP" : "PRESS A + B TO HOLD BOTH", C_CREAM, true);
 				vb_text_c(b, 200, 198, 1, "OR TURN FAST AND LET GO TO THROW", C_YELLOW, true);
 			} else {
-				vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH BOTH HANDS TO RIP", C_CREAM, true);
+				vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH A + B TO RIP", C_CREAM, true);
 				vb_text_c(b, 200, 198, 1, "OR SWING AND LET GO TO THROW", C_YELLOW, true);
 			}
 			vb_bar(b, 100, 216, 200, 9, g_act[vi].tear, C_RED);
@@ -5739,38 +5900,38 @@ static void ui_build(void)
 			static const char *k_helpNew[] = {
 				"GYRO + D-PAD ........ LOOK",
 				"L/ZL  R/ZR .......... HAND UP/DOWN",
-				"L+ZL OR R+ZR ........ THAT HAND GRABS",
-				"A ................... BOTH HANDS GRAB",
-				"B RESPAWN   START PAUSE MENU",
+				"A: RIGHT HAND GRAB   B: LEFT HAND GRAB",
+				"PRESS ONCE TO GRAB, AGAIN TO LET GO",
+				"START PAUSE MENU   X: JUMP   Y: ARM MODE",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
-				"X: JUMP   Y: ARM MODE",
+				"Y ON THE SHOP MAT OPENS THE SHOP",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
-				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
-				"ARMS APART TO RIP THEM. HOLDING IS SAFE.",
+				"HOLD WITH BOTH HANDS (A + B), THEN PULL",
+				"YOUR ARMS APART TO RIP THEM. HOLDING IS SAFE.",
 				"SWING YOUR ARMS, LET GO = THROW THEM!"
 			};
 			static const char *k_helpOld[] = {
 				"OLD 3DS MODE (AUTO-RESET ALWAYS ON)",
 				"GYRO + D-PAD ........ LOOK",
 				"L  R ................ THAT HAND DOWN",
-				"A ................... BOTH HANDS GRAB",
-				"B RESPAWN   START PAUSE MENU",
+				"A: RIGHT HAND GRAB   B: LEFT HAND GRAB",
+				"PRESS ONCE TO GRAB, AGAIN TO LET GO",
+				"START PAUSE MENU   X: JUMP   MENU: SETTINGS",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
-				"X: JUMP   MENU: SETTINGS",
 				"MONSTER: GRAB A RUNNER AND HOLD.",
-				"HOLD WITH BOTH HANDS, THEN PULL YOUR",
-				"ARMS APART TO RIP THEM. HOLDING IS SAFE.",
+				"HOLD WITH BOTH HANDS (A + B), THEN PULL",
+				"YOUR ARMS APART TO RIP THEM. HOLDING IS SAFE.",
 				"SWING YOUR ARMS, LET GO = THROW THEM!"
 			};
 			static const char *k_helpWalk[] = {
 				"WALKING: SAME SPEED IN EVERY STYLE",
 				"MOVE: STICK OR D-PAD (SEE THE MOVE TAB)",
 				"LOOK: GYRO + C-STICK (D-PAD TOO IN STICK WALK)",
-				"R / ZR / A ......... GRAB (REACH AND HOLD)",
+				"A: RIGHT HAND GRAB   B: LEFT HAND GRAB",
+				"PRESS ONCE TO GRAB, AGAIN TO LET GO",
 				"L / ZL ............. PULL ARMS APART",
-				"B RESPAWN   START PAUSE MENU",
-				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
-				"MONSTER: HOLD R TO GRAB A RUNNER.",
+				"START PAUSE MENU   SELECT RECENTER",
+				"MONSTER: GRAB A RUNNER WITH A + B.",
 				"WHILE HOLDING, ALSO HOLD L TO RIP THEM.",
 				"TURN FAST, THEN LET GO = THROW THEM!",
 				"X = JUMP. NO WALL HANGING, NO FLYING"
@@ -5778,7 +5939,6 @@ static void ui_build(void)
 			const char **k_help = walk_style() ? k_helpWalk : (g_o3ds ? k_helpOld : k_helpNew);
 			for (int i = 0; i < 11; i++) {
 				const char *line = k_help[i];
-				if (g_online && strncmp(line, "B RESPAWN", 9) == 0) line = "START PAUSE MENU   (NO RESPAWN ONLINE)";
 				vb_text(b, 12, 72.0f + (float)i * 14.0f, 1, line, i >= 7 ? C_YELLOW : C_CREAM);
 			}
 		}
@@ -5803,7 +5963,7 @@ static void ui_build(void)
 	}
 
 	/* footer */
-	vb_text(b, 6, 224, 1, walk_style() ? (g_online ? "WALKING  SELECT: RECENTER" : "WALKING  SELECT: RECENTER  B: RESPAWN") : (g_o3ds ? "OLD 3DS  X: JUMP  SELECT: RECENTER" : "X: JUMP  Y: ARM MODE  SELECT: RECENTER"), C_GREY);
+	vb_text(b, 6, 224, 1, walk_style() ? "A/B: GRAB  X: JUMP  SELECT: RECENTER" : (g_o3ds ? "OLD 3DS  A/B: GRAB  X: JUMP  SELECT: RECENTER" : "A/B: GRAB  X: JUMP  Y: ARM MODE  SELECT: RECENTER"), C_GREY);
 	vb_text(b, 6, 232, 1, g_calMsg[0] ? g_calMsg : g_saveStatus, g_calMsg[0] ? C_YELLOW : C_GREY);
 	vb_flush(b, g_uiStart);
 }
@@ -5893,7 +6053,7 @@ static void return_to_menu(const char *note)
 	g_online = false;
 	memset(g_act, 0, sizeof(g_act));
 	memset(g_nr, 0, sizeof(g_nr));
-	memset(g_gib, 0, sizeof(g_gib));
+	memset(g_gib, 0, sizeof(g_gib)); gore_clear();
 	memset(g_half, 0, sizeof(g_half));
 	g_hurt = g_slap = g_shake = 0.0f;
 	g_monster = 0;
@@ -5901,7 +6061,7 @@ static void return_to_menu(const char *note)
 	g_phase = PH_INTERMISSION;
 	g_msgTimer = 0;
 	g_scene = SC_MENU;
-	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_touchOwner = 0; g_shopOpen = false;
+	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_touchOwner = 0; g_shopOpen = false; grab_clear();
 	snprintf(g_menuNote, sizeof(g_menuNote), "%s", note ? note : "");
 }
 
@@ -6131,7 +6291,7 @@ static void info_ui_build(void)              /* bottom screen: how to read the c
 	vb_flush(b, g_uiStart);
 }
 
-enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT };
+enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN };
 #define PAUSE_Y0    42
 #define PAUSE_STEP  38
 #define PAUSE_H     32
@@ -6140,6 +6300,7 @@ static int pause_items(int *ids)             /* which rows the pause menu has (N
 {
 	int n = 0;
 	ids[n++] = PA_RESUME;
+	if (!g_online) ids[n++] = PA_RESPAWN;
 	if (g_online) ids[n++] = PA_MIC;
 	if (g_online) ids[n++] = PA_INFO;
 	ids[n++] = PA_MENU;
@@ -6168,6 +6329,7 @@ static void pause_frame(u32 down)
 	if (pick < 0) return;
 	switch (ids[pick]) {
 	case PA_RESUME: g_paused = false; g_touchOwner = 0; break;
+	case PA_RESPAWN: g_paused = false; g_touchOwner = 0; reset_player(); break;
 	case PA_MIC:    voice_toggle_mute(); break;
 	case PA_INFO:   g_infoOpen = true; break;
 	case PA_MENU:   return_to_menu(g_online ? "YOU LEFT THE ONLINE GAME" : NULL); break;
@@ -6186,7 +6348,7 @@ static void pause_ui_build(void)
 	int ids[5];
 	int n = pause_items(ids);
 	for (int i = 0; i < n; i++) {
-		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME")));
+		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME")));
 		menu_btn(b, 20, (float)(PAUSE_Y0 + i * PAUSE_STEP), 280, (float)PAUSE_H, lab, 2, i == g_pauseSel);
 	}
 	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B / START: RESUME", C_GREY);
@@ -6342,12 +6504,11 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 		if (g_selHold >= 1.5f && !g_selFired && g_calStage == 0) { start_calibration(); g_selFired = true; }
 	} else { g_selHold = 0.0f; g_selFired = false; }
 
-	if (down & KEY_B) {
-		if (shop_in_zone()) { shop_open(); g_touchOwner = 0; }     /* at the shop counter, B opens the shop */
-		else reset_player();
-	}
-	if (down & KEY_Y) {                         /* MANUAL <-> AUTO-RESET arms */
-		if (walk_style()) {
+	if (down & KEY_Y) {                         /* at the shop counter Y opens the shop, otherwise MANUAL <-> AUTO-RESET arms */
+		if (shop_in_zone()) {
+			shop_open();
+			g_touchOwner = 0;
+		} else if (walk_style()) {
 			set_msg("ARM MODE: ARM PUSH ONLY", 90);
 		} else if (g_o3ds) {
 			set_msg("OLD 3DS: AUTO-RESET ALWAYS ON", 90);
@@ -6374,7 +6535,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	if (held & KEY_DDOWN) *dpadPitch -= DPAD_PITCH_DPS * DEG2RAD * DT;
 	}
 
-	/* triggers + grips: L+ZL (left) or R+ZR (right) together = that hand grabs */
+	/* triggers: raise / lower the hands */
 	if (g_o3ds) {                               /* old 3DS: the only triggers (L, R) lower that hand */
 		in->ydir[0] = (held & KEY_L) ? -1 : 0;
 		in->ydir[1] = (held & KEY_R) ? -1 : 0;
@@ -6382,9 +6543,16 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 		in->ydir[0] = ((held & KEY_L) ? 1 : 0) + ((held & KEY_ZL) ? -1 : 0);
 		in->ydir[1] = ((held & KEY_R) ? 1 : 0) + ((held & KEY_ZR) ? -1 : 0);
 	}
-	in->grabA = (held & KEY_A) != 0;
-	in->grabH[0] = (held & KEY_L) && (held & KEY_ZL);
-	in->grabH[1] = (held & KEY_R) && (held & KEY_ZR);
+	/* GRAB = a toggle per hand, the same on a New and an Old 3DS: A = right hand, B = left hand.
+	 * Press once to grab (a surface, a football, a runner), press again to let go. */
+	if (!g_act[0].alive) grab_clear();
+	else {
+		if (down & KEY_B) g_grabTog[0] = !g_grabTog[0];
+		if (down & KEY_A) g_grabTog[1] = !g_grabTog[1];
+	}
+	in->grabA = false;
+	in->grabH[0] = g_grabTog[0];
+	in->grabH[1] = g_grabTog[1];
 
 	/* sticks + touch */
 	circlePosition cp, cs;
@@ -6449,17 +6617,17 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 			g_stickPitch = (g_set.invertY ? -lky : lky) * rate;
 		}
 
-		/* arms: they rest at your sides and swing a little as you walk.  R / ZR / A reaches out and grabs (the hands follow where
+		/* arms: they rest at your sides and swing a little as you walk.  A / B reach out and grab (the hands follow where
 		 * you look up / down); while you hold somebody, L / ZL pulls your arms apart (that is how you rip them). */
 		const Actor *me = &g_act[0];
-		const bool grab = (held & (KEY_A | KEY_R | KEY_ZR)) != 0;
 		const bool pull = (held & (KEY_L | KEY_ZL)) != 0;
 		const bool holding = me->hand[0].held >= 0 || me->hand[1].held >= 0;
 		g_walkPhase += ml * 4.0f * DT;
 		if (g_walkPhase > 2.0f * PI_F) g_walkPhase -= 2.0f * PI_F;
 		in->useY = true;
 		in->ydir[0] = in->ydir[1] = 0;
-		in->grabH[0] = in->grabH[1] = false;
+		in->grabH[0] = g_grabTog[0];
+		in->grabH[1] = g_grabTog[1];
 		for (int h = 0; h < 2; h++) {
 			float side = (h == 0) ? -1.0f : 1.0f;
 			float sw = sinf(g_walkPhase + (h ? PI_F : 0.0f)) * 0.30f * ml;
@@ -6467,9 +6635,10 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 			in->sz[h] = 0.10f + sw;
 			in->yset[h] = -0.05f;
 		}
-		if (grab) {
+		{
 			float ry = clampf(sinf(me->pitch) * 1.2f, -0.8f, 0.9f);
 			for (int h = 0; h < 2; h++) {
+				if (!g_grabTog[h]) continue;               /* only a hand that is set to grab reaches out */
 				in->sx[h] = (h == 0 ? -0.20f : 0.20f);
 				in->sz[h] = 1.0f;
 				in->yset[h] = ry;
@@ -6482,7 +6651,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 				in->yset[h] = 0.20f;
 			}
 		}
-		in->grabA = grab;
+		in->grabA = false;
 		return;
 	}
 
@@ -6589,6 +6758,26 @@ static void draw_shadow(const M4 *vp, V3 p, float radius, float strength)
 	M4 mvp = m4_mul(vp, &m);
 	float tint[4] = { 1, 1, 1, a };
 	draw_range(&mvp, T_SHADOW, g_quadStart, 6, tint);
+}
+
+/* a blood splat / pool stuck to a floor or wall */
+static void draw_blood(const M4 *vp, const Decal *d, int idx)
+{
+	if (!in_view(d->p, d->size + 0.3f)) return;
+	if (g_quality >= 2 && d->size < 0.25f) return;
+	float a = clampf(d->life / 4.0f, 0.0f, 1.0f) * 0.92f;
+	V3 n = d->n;
+	V3 t = (fabsf(n.y) < 0.9f) ? v3(0, 1, 0) : v3(1, 0, 0);
+	V3 right = v3norm(v3cross(t, n));
+	V3 fwd = v3cross(right, n);
+	float c = cosf(d->ang), sn = sinf(d->ang);
+	V3 r2 = v3add(v3mul(right, c), v3mul(fwd, sn));
+	V3 f2 = v3sub(v3mul(fwd, c), v3mul(right, sn));
+	V3 pos = v3add(d->p, v3mul(n, 0.012f + 0.0025f * (float)(idx % 8)));
+	M4 m = m4_basis(v3mul(r2, d->size), n, v3mul(f2, d->size * d->asp), pos);
+	M4 mvp = m4_mul(vp, &m);
+	float tint[4] = { 1, 1, 1, a };
+	draw_range(&mvp, T_BLOOD, g_quadStart, 6, tint);
 }
 
 static void draw_vignette(float intensity, float r, float g, float b, float fovDeg)
@@ -6929,11 +7118,16 @@ static void draw_actor_overlay(const M4 *vp, int e)
 	}
 	const float hk = k;
 	for (int h = 0; h < 2; h++) {
+		V3 S = v3add(shoulder_pos(a, h), pz.arm[h]), E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
+		if (a->gore > 0.0f) {                               /* blood on the hands and forearms after a rip */
+			float bt[4] = { 0.50f, 0.02f, 0.03f, clampf(a->gore / 3.0f, 0.0f, 1.0f) * 0.75f };
+			draw_sphere(vp, H, HAND_R * 1.15f * hk * 1.09f, lod_at(H, 1), T_WHITE, bt);
+			if (tier < 2) draw_limb_e(vp, E, H, 0.100f * hk * 1.14f, lod_at(E, 1), T_WHITE, bt);
+		}
 		int st = hand_vstate(a, e, h);
 		if (st == 0) continue;
 		float fist = (st == 2) ? 0.85f : 1.0f;
 		float tint[4] = { k_state[st][0], k_state[st][1], k_state[st][2], k_state[st][3] * 0.45f };
-		V3 S = v3add(shoulder_pos(a, h), pz.arm[h]), E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
 		draw_sphere(vp, H, HAND_R * 1.15f * fist * hk * 1.07f, lod_at(H, 1), T_WHITE, k_state[st]);
 		if (tier == 0) {                                    /* arm shells: you, or anybody close by */
 			draw_limb_e(vp, S, E, 0.115f * hk * 1.16f, lod_at(E, 1), T_WHITE, tint);
@@ -6956,15 +7150,35 @@ static void draw_half(const M4 *vp, const Half *h)
 	r = v3norm(r);
 	V3 f = v3cross(up, r);
 	const int tier = lod_at(h->p, 0);
-	static const float wound[4] = { 0.78f, 0.05f, 0.06f, 1.0f };
+	static const float wound[4] = { 0.62f, 0.03f, 0.05f, 1.0f };
+	static const float meat[4] = { 0.88f, 0.14f, 0.12f, 1.0f };
+	static const float boneT[4] = { 0.93f, 0.89f, 0.78f, 1.0f };
+	static const float gut[4] = { 0.82f, 0.38f, 0.42f, 1.0f };
+	V3 sway = v3(sinf(g_time * 2.5f + h->ang) * 0.04f, 0.0f, cosf(g_time * 2.1f + h->ang) * 0.04f);
 	if (h->kind == 0) {
 		draw_ell(vp, h->p, r, up, f, 0.29f * sc, 0.19f * sc, 0.19f * sc, tier == 0 ? 1 : 2, fur, k_white);
-		draw_ell(vp, v3sub(h->p, v3mul(up, 0.175f * sc)), r, up, f, 0.13f * sc, 0.03f * sc, 0.11f * sc, 2, T_WHITE, wound);
+		V3 wc = v3sub(h->p, v3mul(up, 0.175f * sc));
+		draw_ell(vp, wc, r, up, f, 0.14f * sc, 0.035f * sc, 0.12f * sc, 2, T_WHITE, wound);                 /* raw edge */
+		if (tier < 2) {
+			draw_ell(vp, v3sub(wc, v3mul(up, 0.012f * sc)), r, up, f, 0.10f * sc, 0.03f * sc, 0.085f * sc, 2, T_WHITE, meat);   /* torn muscle */
+			draw_ell(vp, v3sub(wc, v3mul(up, 0.022f * sc)), r, up, f, 0.028f * sc, 0.03f * sc, 0.028f * sc, 2, T_WHITE, boneT);  /* spine */
+			V3 g1 = v3add(wc, v3add(v3(0, -0.14f * sc, 0), sway)), g2 = v3add(g1, v3add(v3(0, -0.13f * sc, 0), v3mul(sway, -0.8f)));
+			draw_limb_e(vp, wc, g1, 0.07f * sc, 2, T_WHITE, gut);                                            /* something dangling */
+			draw_limb_e(vp, g1, g2, 0.055f * sc, 2, T_WHITE, gut);
+		}
 		V3 hc = v3add(v3add(h->p, v3mul(up, 0.34f * sc)), v3mul(f, 0.09f * sc));
 		draw_head(vp, hc, r, up, f, v3(sc, sc, sc), 1.0f, tier, false, fur, 0, 0);
 	} else {
 		draw_ell(vp, h->p, r, up, f, 0.25f * sc, 0.12f * sc, 0.22f * sc, tier == 0 ? 1 : 2, fur, k_white);
-		draw_ell(vp, v3add(h->p, v3mul(up, 0.105f * sc)), r, up, f, 0.14f * sc, 0.03f * sc, 0.12f * sc, 2, T_WHITE, wound);
+		V3 wc = v3add(h->p, v3mul(up, 0.105f * sc));
+		draw_ell(vp, wc, r, up, f, 0.15f * sc, 0.035f * sc, 0.13f * sc, 2, T_WHITE, wound);
+		if (tier < 2) {
+			draw_ell(vp, v3add(wc, v3mul(up, 0.012f * sc)), r, up, f, 0.11f * sc, 0.03f * sc, 0.09f * sc, 2, T_WHITE, meat);
+			draw_ell(vp, v3add(wc, v3mul(up, 0.022f * sc)), r, up, f, 0.028f * sc, 0.03f * sc, 0.028f * sc, 2, T_WHITE, boneT);
+			V3 g1 = v3add(wc, v3add(v3(0, -0.14f * sc, 0), sway)), g2 = v3add(g1, v3add(v3(0, -0.15f * sc, 0), v3mul(sway, -0.8f)));
+			draw_limb_e(vp, wc, g1, 0.08f * sc, 2, T_WHITE, gut);
+			draw_limb_e(vp, g1, g2, 0.06f * sc, 2, T_WHITE, gut);
+		}
 	}
 }
 
@@ -6987,15 +7201,40 @@ static void draw_gib(const M4 *vp, const Gib *g)
 {
 	static const float tint[4] = { 1.0f, 0.55f, 0.55f, 1.0f };
 	float sc = clampf(g->life / 1.5f, 0.0f, 1.0f);
-	if (g->shape == 2) {                                   /* red chunk */
-		static const float red[4] = { 0.80f, 0.06f, 0.06f, 1.0f };
-		draw_sphere(vp, g->p, g->r * sc, lod_at(g->p, 1), T_WHITE, red);
+	float ca = cosf(g->ang), sa = sinf(g->ang);
+	V3 ax = v3(ca, 0.0f, sa), ay = v3(0.0f, 1.0f, 0.0f), az = v3(-sa, 0.0f, ca);
+	float t = g->tone;
+	if (g->shape == 2) {                                   /* chunk of meat: dark or bright red, a lumpy ellipsoid */
+		float col[4] = { 0.55f + 0.30f * t, 0.03f + 0.05f * t, 0.04f, 1.0f };
+		draw_ell(vp, g->p, ax, ay, az, g->r * sc * 1.3f, g->r * sc * 0.8f, g->r * sc, lod_at(g->p, 1), T_WHITE, col);
+	} else if (g->shape == 4) {                            /* organ: dark purple-red and bigger */
+		float col[4] = { 0.38f + 0.22f * t, 0.04f, 0.12f + 0.10f * t, 1.0f };
+		draw_ell(vp, g->p, ax, ay, az, g->r * sc * 1.4f, g->r * sc * 0.9f, g->r * sc, lod_at(g->p, 1), T_WHITE, col);
+	} else if (g->shape == 3) {                            /* bone shard: pale shaft with two knobs */
+		static const float bone[4] = { 0.93f, 0.89f, 0.78f, 1.0f };
+		V3 e = v3mul(ax, g->r * sc * 2.2f);
+		draw_limb_e(vp, v3sub(g->p, e), v3add(g->p, e), g->r * sc * 0.9f, 2, T_WHITE, bone);
+		draw_sphere(vp, v3add(g->p, e), g->r * sc * 0.75f, 2, T_WHITE, bone);
+		draw_sphere(vp, v3sub(g->p, e), g->r * sc * 0.75f, 2, T_WHITE, bone);
 	} else if (g->shape == 0) {
 		draw_sphere(vp, g->p, g->r * sc, lod_at(g->p, 1), T_FUR0 + g->skin, tint);
-	} else {
-		V3 ax = v3(cosf(g->ang) * 0.27f * sc, 0.0f, sinf(g->ang) * 0.27f * sc);
-		draw_limb(vp, v3sub(g->p, ax), v3add(g->p, ax), 0.11f * sc, T_FUR0 + g->skin, tint);
+	} else {                                               /* arm with a raw red stump */
+		static const float stump[4] = { 0.70f, 0.04f, 0.05f, 1.0f };
+		V3 e = v3(ca * 0.27f * sc, 0.0f, sa * 0.27f * sc);
+		draw_limb(vp, v3sub(g->p, e), v3add(g->p, e), 0.11f * sc, T_FUR0 + g->skin, tint);
+		draw_sphere(vp, v3add(g->p, e), 0.07f * sc, 2, T_WHITE, stump);
 	}
+}
+
+/* a flying drop of blood: a short streak along its direction */
+static void draw_drop(const M4 *vp, const Drop *d)
+{
+	static const float red[4] = { 0.50f, 0.02f, 0.03f, 1.0f };
+	if (!in_view(d->p, 0.3f)) return;
+	float sp = v3len(d->v);
+	V3 dir = (sp > 0.01f) ? v3mul(d->v, 1.0f / sp) : v3(0, -1, 0);
+	float len = clampf(sp * 0.025f, 0.03f, 0.14f);
+	draw_limb(vp, d->p, v3sub(d->p, v3mul(dir, len)), d->size * 1.6f, T_WHITE, red);
 }
 
 /* the start menu looks around the ground floor */
@@ -7073,6 +7312,7 @@ static void render_scene(void)
 		for (int i = 0; i < NUM_ACTORS; i++)
 			if (g_act[i].alive && v3len(v3sub(g_act[i].pos, g_camEye)) < 24.0f) draw_shadow(&vp, g_act[i].pos, 0.35f, 0.6f);
 	if (balls_active()) for (int i = 0; i < NUM_BALLS; i++) draw_shadow(&vp, g_ball[i].p, 0.16f, 0.5f);
+	for (int i = 0; i < MAX_DECALS; i++) if (g_decal[i].on) draw_blood(&vp, &g_decal[i], i);        /* blood on the floor and walls */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 
 	/* everybody (including you) + torn-apart pieces */
@@ -7080,6 +7320,7 @@ static void render_scene(void)
 		if (i == 0 || (v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f && in_view(g_act[i].pos, 1.7f))) draw_actor(&vp, i);
 	for (int i = 0; i < MAX_GIBS; i++)
 		if (g_gib[i].on && in_view(g_gib[i].p, 0.5f)) draw_gib(&vp, &g_gib[i]);
+	if (g_quality < 2) for (int i = 0; i < MAX_DROPS; i++) if (g_drop[i].on) draw_drop(&vp, &g_drop[i]);
 	for (int i = 0; i < MAX_HALVES; i++)
 		if (g_half[i].on && in_view(g_half[i].p, 0.9f)) draw_half(&vp, &g_half[i]);
 	if (balls_active()) for (int i = 0; i < NUM_BALLS; i++) if (in_view(g_ball[i].p, 0.4f)) draw_ball(&vp, &g_ball[i]);
@@ -7093,6 +7334,7 @@ static void render_scene(void)
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	draw_vignette(g_slap * 0.85f, 1.0f, 0.93f, 0.85f, g_fovCur);                       /* hard slap       */
 	draw_vignette(g_hurt * 0.95f, 0.80f, 0.02f, 0.02f, g_fovCur);                      /* torn apart      */
+	draw_vignette(g_splat * 0.80f, 0.60f, 0.0f, 0.02f, g_fovCur);                      /* blood on the lens */
 	if (g_act[0].monster && g_act[0].alive)                                              /* you are monster */
 		draw_vignette(0.22f + 0.08f * sinf(g_time * 3.0f), 0.75f, 0.08f, 0.05f, g_fovCur);
 
@@ -7233,6 +7475,7 @@ int main(int argc, char **argv)
 		if (down & KEY_START) {
 			if (ok && g_scene == SC_GAME) {            /* START in a game = pause menu (START again = resume) */
 				if (g_shopOpen) g_shopOpen = false; else g_paused = !g_paused;      /* START closes the shop first */
+				grab_clear();
 				g_infoOpen = false;
 				g_pauseSel = 0;
 				g_touchOwner = 0;
@@ -7251,6 +7494,7 @@ int main(int argc, char **argv)
 
 		if (g_scene == SC_GAME) {
 			if (g_shopOpen && !(g_online && g_zone == 1)) g_shopOpen = false;      /* the shop only exists in the hangout */
+			const bool menuWas = g_paused || g_shopOpen;      /* a button that was pressed inside a menu must not also reach the game */
 			if (g_paused) pause_frame(down); else if (g_shopOpen) shop_frame(down);           /* the pause menu: resume / net info / main menu / quit */
 			if (g_quit) break;
 			if (g_scene == SC_GAME) {                  /* (not if we just went back to the main menu) */
@@ -7263,7 +7507,7 @@ int main(int argc, char **argv)
 					g_stickYaw = 0.0f;
 					g_stickPitch = 0.0f;
 				} else {
-					read_input(&in, &dpadYaw, &dpadPitch, down, held);
+					read_input(&in, &dpadYaw, &dpadPitch, menuWas ? (down & ~(u32)(KEY_A | KEY_B | KEY_Y)) : down, held);
 				}
 				if (g_online) net_pump();              /* what the server told us since last frame */
 				if (!(g_paused || g_shopOpen) || g_online)             /* offline the whole world stops; online it has to keep going */
