@@ -1932,7 +1932,7 @@ static void build_lobby(void)
 	add_solid(T_COUCH, -1, -1, -10.2f, 0.30f, -8.6f, 0.45f, 0.30f, 0.45f, 0, 1.5f);
 	add_solid(T_COUCH, -1, -1, -2.6f, 0.30f, -8.6f, 0.45f, 0.30f, 0.45f, 0, 1.5f);
 	add_solid(T_WOOD, -1, -1, -6.0f, 3.4f, -11.85f, 2.3f, 0.5f, 0.1f, 0, 2.0f);
-	add_sign("HANGOUT", v3(-6.0f, 3.4f, -11.735f), v3(-1, 0, 0), 0.7f, 1.0f, 0.86f, 0.25f);
+	add_sign("HANGOUT", v3(-6.0f, 3.4f, -11.735f), v3(1, 0, 0), 0.7f, 1.0f, 0.86f, 0.25f);
 
 	/* shop: counter, shelves behind it, a red awning and a hanging sign */
 	add_solid(T_WOOD, T_CONC, -1, 9.0f, 0.55f, 0.0f, 0.5f, 0.55f, 3.2f, 0, 2.0f);
@@ -1957,7 +1957,7 @@ static void build_lobby(void)
 	add_solid(T_RUG, -1, -1, PORTAL_X, 1.5f, -11.9f, 1.5f, 1.5f, 0.08f, 0, 1.5f);
 	add_solid(T_WOOD, -1, -1, PORTAL_X, 4.2f, -11.85f, 2.5f, 0.5f, 0.1f, 0, 2.0f);
 	add_solid(T_RUG, T_RUG, T_RUG, PORTAL_X, 0.02f, PORTAL_Z, 1.7f, 0.02f, 1.2f, 0, 1.5f);
-	add_sign("MONSTER TAG", v3(PORTAL_X, 4.2f, -11.735f), v3(-1, 0, 0), 0.5f, 1.0f, 0.25f, 0.15f);
+	add_sign("MONSTER TAG", v3(PORTAL_X, 4.2f, -11.735f), v3(1, 0, 0), 0.5f, 1.0f, 0.25f, 0.15f);
 
 	/* things to climb and bounce off */
 	add_solid(T_CONC, -1, -1, -9.5f, 0.4f, 7.0f, 2.5f, 0.4f, 2.0f, 0, 2.0f);
