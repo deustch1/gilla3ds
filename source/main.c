@@ -2769,7 +2769,7 @@ static V3 shoulder_pos(const Actor *a, int h)
 #define INTERMISSION_T    8.0f
 #define ROUND_T           75.0f
 #define ROUND_END_T       5.0f
-#define MAX_GIBS          40
+#define MAX_GIBS          64
 
 /* throwing: let go of somebody you hold while swinging your arms and they fly off */
 #define THROW_BOOST       1.45f     /* thrown speed = how fast they were moving x this */
@@ -2781,17 +2781,17 @@ static V3 shoulder_pos(const Actor *a, int h)
 #define THROW_BOUNCE      0.45f     /* how bouncy walls / floors are in flight     */
 #define THROW_DAZE_T      0.6f      /* bot runners are dazed this long after landing */
 
-typedef struct { V3 p, v; float r, life, ang, spin, tone; int skin, shape; bool on; } Gib;   /* shape: 0 fur ball, 1 arm, 2 meat chunk, 3 bone, 4 organ */
+typedef struct { V3 p, v; float r, life, age, ang, spin, tone; int skin, shape; bool on, rest; } Gib;   /* shape: 0 fur ball, 1 arm, 2 meat chunk, 3 bone, 4 organ */
 
 enum { PH_INTERMISSION, PH_RUNNING, PH_END, PH_WAIT };   /* PH_WAIT: online lobby, waiting for 2+ players */
 static Gib   g_gib[MAX_GIBS];
 
 /* The two halves of a body that was torn apart: they stay in the monster's hands for a moment, then drop and tumble. */
-#define MAX_HALVES   8
+#define MAX_HALVES   12
 #define HALF_HOLD_T  0.9f
 typedef struct {
 	V3    p, v, up, hint, axis;     /* up = from the belly end toward the head end; hint = which way the face looks */
-	float ang, spin, life, hold, r;
+	float ang, spin, life, age, hold, r;
 	int   skin, kind, holder, hand; /* kind 0 = head + chest, 1 = belly, 2 = a head, 3 = chest + belly with a torn neck */
 	float bleed;                    /* seconds it still bleeds */
 	bool  pooled, on;
@@ -2815,7 +2815,7 @@ static float frand01(void) { return (float)(rand() & 0x7fff) / 32767.0f; }
  *  GORE: blood droplets that fly, and blood splats / pools that stay on the floor and walls for a while.
  * ------------------------------------------------------------------------- */
 #define MAX_DROPS   48
-#define MAX_DECALS  56
+#define MAX_DECALS  96
 typedef struct { V3 p, v; float size, life; bool on; } Drop;
 typedef struct { V3 p, n; float size, maxSize, grow, life, ang, asp; bool on; } Decal;
 static Drop  g_drop[MAX_DROPS];
@@ -2857,8 +2857,6 @@ static void gore_update(void)
 	for (int i = 0; i < MAX_DECALS; i++) {
 		Decal *d = &g_decal[i];
 		if (!d->on) continue;
-		d->life -= DT;
-		if (d->life <= 0.0f) { d->on = false; continue; }
 		if (d->size < d->maxSize) d->size = fminf(d->maxSize, d->size + d->grow * DT);
 	}
 	for (int i = 0; i < MAX_DROPS; i++) {
@@ -2888,14 +2886,16 @@ static int count_runners(void)
 
 static void spawn_gib(V3 p, V3 v, float r, int skin, int shape)
 {
-	for (int i = 0; i < MAX_GIBS; i++) {
-		Gib *g = &g_gib[i];
-		if (g->on) continue;
-		g->on = true; g->p = p; g->v = v; g->r = r; g->life = 9.0f;
-		g->ang = frand01() * 6.28f; g->spin = (frand01() - 0.5f) * 12.0f;
-		g->skin = skin; g->shape = shape; g->tone = frand01();
-		return;
+	int slot = 0;
+	for (int i = 0; i < MAX_GIBS; i++) {                 /* a free slot, else replace the oldest piece */
+		if (!g_gib[i].on) { slot = i; break; }
+		if (g_gib[i].age > g_gib[slot].age) slot = i;
 	}
+	Gib *g = &g_gib[slot];
+	memset(g, 0, sizeof(*g));
+	g->on = true; g->p = p; g->v = v; g->r = r; g->life = 9.0f;
+	g->ang = frand01() * 6.28f; g->spin = (frand01() - 0.5f) * 12.0f;
+	g->skin = skin; g->shape = shape; g->tone = frand01();
 }
 
 /* rotate v around the unit axis k */
@@ -2910,7 +2910,7 @@ static Half *spawn_half(V3 p, V3 up, V3 hint, int skin, int kind, int holder, in
 	int slot = 0;
 	for (int i = 0; i < MAX_HALVES; i++) {
 		if (!g_half[i].on) { slot = i; break; }
-		if (g_half[i].life < g_half[slot].life) slot = i;
+		if (g_half[i].age > g_half[slot].age) slot = i;
 	}
 	Half *h = &g_half[slot];
 	memset(h, 0, sizeof(*h));
@@ -2942,8 +2942,7 @@ static void halves_update(void)
 	for (int i = 0; i < MAX_HALVES; i++) {
 		Half *h = &g_half[i];
 		if (!h->on) continue;
-		h->life -= DT;
-		if (h->life <= 0.0f) { h->on = false; continue; }
+		h->age += DT;                                           /* halves stay until the next round */
 		if (h->bleed > 0.0f) h->bleed -= DT;
 		if (h->hold > 0.0f) {                                   /* still held up in the monster's hand */
 			h->hold -= DT;
@@ -2955,6 +2954,7 @@ static void halves_update(void)
 			half_bleed(h, 0.55f);
 			continue;
 		}
+		if (h->pooled && v3len(h->v) < 0.3f) { h->v = v3(0, 0, 0); half_bleed(h, 0.06f); continue; }   /* lying still */
 		h->v.y -= GRAVITY * DT;
 		h->p = v3add(h->p, v3mul(h->v, DT));
 		h->ang += h->spin * DT;
@@ -3020,8 +3020,8 @@ static void gibs_update(void)
 	for (int i = 0; i < MAX_GIBS; i++) {
 		Gib *g = &g_gib[i];
 		if (!g->on) continue;
-		g->life -= DT;
-		if (g->life <= 0.0f) { g->on = false; continue; }
+		g->age += DT;                                      /* pieces stay until the next round */
+		if (g->rest) continue;                             /* lying still: no physics needed */
 		g->v.y -= GRAVITY * DT;
 		g->p = v3add(g->p, v3mul(g->v, DT));
 		g->ang += g->spin * DT;
@@ -3042,7 +3042,10 @@ static void gibs_update(void)
 					}
 					g->v = v3sub(g->v, v3mul(n, 1.35f * vn));
 				}
-				if (n.y > 0.6f) { g->v.x *= 0.96f; g->v.z *= 0.96f; g->spin *= 0.95f; }
+				if (n.y > 0.6f) {
+					g->v.x *= 0.96f; g->v.z *= 0.96f; g->spin *= 0.95f;
+					if (v3len(g->v) < 0.35f) { g->rest = true; g->v = v3(0, 0, 0); g->spin = 0.0f; }
+				}
 			}
 		}
 	}
