@@ -481,6 +481,7 @@ static int  g_scene = SC_MENU;
 static char g_menuNote[80] = "";             /* a message shown on the start menu */
 static bool g_paused = false;                /* the pause menu is open (in a game, online or offline) */
 static bool g_infoOpen = false;              /* the NETWORK INFO screen is open (menu, connect screen or pause menu) */
+static bool g_hideUI = false;                /* the HIDE UI button: no text / menus on either screen */
 static bool g_quit = false;                  /* the pause menu asked to leave the whole game */
 static bool g_grabTog[2];                    /* grab toggles: [0] = left hand (B button), [1] = right hand (A button) */
 static void grab_clear(void) { g_grabTog[0] = g_grabTog[1] = false; }
@@ -2781,7 +2782,7 @@ static V3 shoulder_pos(const Actor *a, int h)
 #define THROW_BOUNCE      0.45f     /* how bouncy walls / floors are in flight     */
 #define THROW_DAZE_T      0.6f      /* bot runners are dazed this long after landing */
 
-typedef struct { V3 p, v; float r, life, age, ang, spin, tone; int skin, shape; bool on, rest; } Gib;   /* shape: 0 fur ball, 1 arm, 2 meat chunk, 3 bone, 4 organ */
+typedef struct { V3 p, v, hv; float r, life, age, ang, spin, tone; int skin, shape, cHand; bool on, rest, carried; } Gib;   /* shape: 0 fur ball, 1 arm, 2 meat chunk, 3 bone, 4 organ */
 
 enum { PH_INTERMISSION, PH_RUNNING, PH_END, PH_WAIT };   /* PH_WAIT: online lobby, waiting for 2+ players */
 static Gib   g_gib[MAX_GIBS];
@@ -2794,7 +2795,9 @@ typedef struct {
 	float ang, spin, life, age, hold, r;
 	int   skin, kind, holder, hand; /* kind 0 = head + chest, 1 = belly, 2 = a head, 3 = chest + belly with a torn neck */
 	float bleed;                    /* seconds it still bleeds */
-	bool  pooled, on;
+	bool  pooled, on, carried;      /* carried: the monster (you) holds this piece in a hand */
+	int   cHand;
+	V3    hv;                       /* smoothed hand velocity = what a throw launches with */
 	int   hat, face, armsOff;       /* kind 2: its cosmetics; kind 3: which arms the body already lost (bit 0 left, bit 1 right) */
 } Half;
 static Half  g_half[MAX_HALVES];
@@ -2944,6 +2947,7 @@ static void halves_update(void)
 		if (!h->on) continue;
 		h->age += DT;                                           /* halves stay until the next round */
 		if (h->bleed > 0.0f) h->bleed -= DT;
+		if (h->carried) { half_bleed(h, 0.3f); continue; }      /* held in a hand: parts_update moves it */
 		if (h->hold > 0.0f) {                                   /* still held up in the monster's hand */
 			h->hold -= DT;
 			V3 target = v3add(g_act[h->holder].hand[h->hand].H, v3mul(h->up, k_halfHold[h->kind]));
@@ -3021,6 +3025,7 @@ static void gibs_update(void)
 		Gib *g = &g_gib[i];
 		if (!g->on) continue;
 		g->age += DT;                                      /* pieces stay until the next round */
+		if (g->carried) continue;                          /* held in a hand: parts_update moves it */
 		if (g->rest) continue;                             /* lying still: no physics needed */
 		g->v.y -= GRAVITY * DT;
 		g->p = v3add(g->p, v3mul(g->v, DT));
@@ -3504,6 +3509,110 @@ static void balls_update(const GameInput *in)
 		if (b->sendT > 0.0f) b->sendT -= DT;
 		ball_physics(i);
 		ball_aim(b, b->ax);
+	}
+}
+
+/* ---------------------------------------------------------------------------
+ *  LOOSE BODY PARTS.  As the monster you can grab any torn-off piece (a head, a chest, a belly, a ripped-off arm)
+ *  with a hand that is set to grab, carry it around and THROW it by letting go while swinging your arm.
+ *  (Online, the carrying and throwing is shown on your own screen; other players see the piece where it lands.)
+ * ------------------------------------------------------------------------- */
+#define PART_GRAB_R     0.45f      /* a hand this close to a piece's surface can pick it up */
+#define PART_MAX_SPEED  14.0f      /* fastest possible throw (m/s) */
+static bool g_partHeld[2];         /* [hand] that hand is carrying a piece */
+
+static bool part_near_hand(V3 H)
+{
+	if (!g_act[0].monster || !g_act[0].alive) return false;
+	for (int i = 0; i < MAX_HALVES; i++) {
+		const Half *q = &g_half[i];
+		if (q->on && !q->carried && v3len(v3sub(H, q->p)) < (PART_GRAB_R + q->r) * 1.3f) return true;
+	}
+	for (int i = 0; i < MAX_GIBS; i++) {
+		const Gib *g = &g_gib[i];
+		if (g->on && g->shape == 1 && !g->carried && v3len(v3sub(H, g->p)) < (PART_GRAB_R + g->r) * 1.3f) return true;
+	}
+	return false;
+}
+
+static void parts_update(const GameInput *in)
+{
+	const Actor *me = &g_act[0];
+	const bool can = me->alive && me->monster;
+	bool busy[2] = { false, false };
+	g_partHeld[0] = g_partHeld[1] = false;
+
+	/* pieces already in a hand: follow it, or fly off when you let go */
+	for (int i = 0; i < MAX_HALVES; i++) {
+		Half *q = &g_half[i];
+		if (!q->on || !q->carried) continue;
+		int h = q->cHand;
+		bool wants = can && !me->armOff[h] && me->hand[h].held < 0 && (in->grabA || in->grabH[h]);
+		if (!wants) {
+			q->carried = false;
+			q->pooled = false;
+			q->hold = 0.0f;
+			q->v = v3clamp(v3mul(q->hv, 1.2f), PART_MAX_SPEED);
+			q->spin = (frand01() - 0.5f) * 8.0f;
+			continue;
+		}
+		V3 np = v3add(me->hand[h].H, v3mul(q->up, k_halfHold[q->kind]));
+		V3 dv = v3mul(v3sub(np, q->p), 1.0f / DT);
+		q->hv = v3add(q->hv, v3mul(v3sub(dv, q->hv), 0.4f));
+		q->p = np;
+		q->v = q->hv;
+		busy[h] = true;
+		g_partHeld[h] = true;
+	}
+	for (int i = 0; i < MAX_GIBS; i++) {
+		Gib *g = &g_gib[i];
+		if (!g->on || !g->carried) continue;
+		int h = g->cHand;
+		bool wants = can && !me->armOff[h] && me->hand[h].held < 0 && (in->grabA || in->grabH[h]);
+		if (!wants) {
+			g->carried = false;
+			g->rest = false;
+			g->v = v3clamp(v3mul(g->hv, 1.2f), PART_MAX_SPEED);
+			g->spin = (frand01() - 0.5f) * 12.0f;
+			continue;
+		}
+		V3 np = me->hand[h].H;
+		V3 dv = v3mul(v3sub(np, g->p), 1.0f / DT);
+		g->hv = v3add(g->hv, v3mul(v3sub(dv, g->hv), 0.4f));
+		g->p = np;
+		g->v = g->hv;
+		busy[h] = true;
+		g_partHeld[h] = true;
+	}
+
+	/* a hand that is set to grab and is near a loose piece picks it up */
+	for (int h = 0; h < 2; h++) {
+		if (busy[h] || !can || me->armOff[h] || me->hand[h].held >= 0 || me->hand[h].grabbed) continue;
+		if (!(in->grabA || in->grabH[h])) continue;
+		V3 H = me->hand[h].H;
+		int bt = -1, bi = -1;
+		float bd = PART_GRAB_R;
+		for (int i = 0; i < MAX_HALVES; i++) {
+			const Half *q = &g_half[i];
+			if (!q->on || q->carried) continue;
+			float d = v3len(v3sub(H, q->p)) - q->r;
+			if (d < bd) { bd = d; bt = 0; bi = i; }
+		}
+		for (int i = 0; i < MAX_GIBS; i++) {
+			const Gib *g = &g_gib[i];
+			if (!g->on || g->shape != 1 || g->carried) continue;
+			float d = v3len(v3sub(H, g->p)) - g->r;
+			if (d < bd) { bd = d; bt = 1; bi = i; }
+		}
+		if (bi < 0) continue;
+		if (bt == 0) {
+			Half *q = &g_half[bi];
+			q->carried = true; q->cHand = h; q->hv = v3(0, 0, 0); q->v = v3(0, 0, 0); q->hold = 0.0f; q->pooled = false;
+		} else {
+			Gib *g = &g_gib[bi];
+			g->carried = true; g->cHand = h; g->hv = v3(0, 0, 0); g->v = v3(0, 0, 0); g->rest = false;
+		}
+		g_partHeld[h] = true;
 	}
 }
 
@@ -4009,8 +4118,8 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 				}
 			}
 		}
-		if (!wants || hd->held >= 0) hd->grabbed = false;
-		else if (!hd->grabbed && hd->contact && !in->kin && !(e == 0 && ball_near_hand(hd->H))) { hd->grabbed = true; hd->anchor = hd->H; }   /* bots never hang on walls */
+		if (!wants || hd->held >= 0 || (e == 0 && g_partHeld[h])) hd->grabbed = false;
+		else if (!hd->grabbed && hd->contact && !in->kin && !(e == 0 && (ball_near_hand(hd->H) || part_near_hand(hd->H)))) { hd->grabbed = true; hd->anchor = hd->H; }   /* bots never hang on walls */
 	}
 
 	/* 3b) Drag what we hold along with the hands.  Holding with BOTH hands and then
@@ -4780,7 +4889,7 @@ static void net_apply_pose(int s, const u8 *p)
 		for (int q = 0; q < 2; q++) {
 			bool off = (p[0] & (0x40 << q)) != 0;
 			if (off && !a->armOff[q]) arm_off(s, q, shoulder_pos(a, q), v3(0, 0, 0));
-			else if (!off && a->armOff[q] && a->armGrace[q] <= 0.0f) a->armOff[q] = false;
+			/* (an arm that is gone stays gone until the next round starts: a late or old pose must never give it back) */
 		}
 	}
 	int hl = p[3], hr = p[4];
@@ -5461,7 +5570,8 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 		actor_step(e, &gi, dy, dp);
 	}
 	if (g_online) net_follow_holder();                                  /* held by another player's monster */
-	balls_update(in);                                                   /* the hangout footballs */
+	balls_update(in);
+	parts_update(in);                                                   /* loose body parts the monster carries and throws */                                                   /* the hangout footballs */
 	{                                                  /* the most stretched held person drives the rubber squeak */
 		float amt = 0.0f;
 		for (int e = 0; e < NUM_ACTORS; e++) {
@@ -5807,6 +5917,7 @@ static void hud_build(void)
 	const Actor *me = &g_act[0];
 	bool dead = !me->alive;
 	if (g_shopOpen) { shop_hud_build(b); vb_flush(b, g_hudStart); return; }
+	if (g_hideUI && !g_paused) { vb_flush(b, g_hudStart); return; }          /* UI hidden: nothing on the top screen */
 	int secs = (int)ceilf(g_phaseT);
 	if (secs < 0) secs = 0;
 	char buf[64];
@@ -5940,6 +6051,9 @@ static void hud_build(void)
 		}
 	}
 
+	if (!dead && me->monster && (g_partHeld[0] || g_partHeld[1]))
+		vb_text_c(b, 200, 150, 1, "HOLDING A BODY PART - LET GO WHILE SWINGING TO THROW IT", C_YELLOW, true);
+
 	if (g_online) {                                              /* connection info, bottom left */
 		snprintf(buf, sizeof(buf), "ONLINE  %d PLAYERS  PING %d", g_net.nPlayers, g_net.ping);
 		vb_text_sh(b, 8, 230, 1, buf, g_net.ping > 250 ? C_YELLOW : C_GREY);
@@ -5989,7 +6103,7 @@ static bool g_menuOpen = false;     /* only used in the touch schemes */
 static int  g_touchOwner = 0;       /* 0 none, 1 arms, 2 menu         */
 static int  g_touchX = 0, g_touchY = 0;
 
-static bool ui_visible(void) { return eff_scheme() == SCHEME_DUAL || g_menuOpen; }
+static bool ui_visible(void) { return !g_hideUI && (eff_scheme() == SCHEME_DUAL || g_menuOpen); }
 
 /* the rows of a page that exist in the current mode (O3DS mode hides the New 3DS only ones) */
 static int ui_visible_items(int page, const UiItem *out[5])
@@ -6075,9 +6189,16 @@ static bool in_mic_button(int px, int py)          /* MIC / MUTE in the top bar 
 	return g_online && px >= 160 && px < 212 && py < 26;
 }
 
-static bool in_menu_button(int px, int py)         /* MENU / CLOSE at the top right */
+static bool in_menu_button(int px, int py)         /* MENU / CLOSE at the top right (upper half; touch schemes only) */
 {
-	return eff_scheme() != SCHEME_DUAL && px >= 222 && py < 32;
+	return !g_hideUI && eff_scheme() != SCHEME_DUAL && px >= 222 && py < 17;
+}
+
+static bool in_hide_button(int px, int py)         /* HIDE UI / SHOW UI at the top right */
+{
+	if (px < 222) return false;
+	if (g_hideUI) return py < 28;
+	return eff_scheme() == SCHEME_DUAL ? py < 22 : (py >= 17 && py < 33);
 }
 
 static void ui_build(void)
@@ -6087,6 +6208,18 @@ static void ui_build(void)
 	char buf[64];
 	const Actor *me = &g_act[0];
 	const bool hang = g_online && g_zone == 1;
+
+	if (g_hideUI) {                                           /* everything hidden: only the SHOW UI button (and MIC online) stay */
+		if (g_online) {
+			const Col dark = { 0.05f, 0.04f, 0.02f, 1.0f };
+			vb_rect(b, 160, 4, 52, 18, g_vcMuted ? C_RED : C_GREEN);
+			vb_text_c(b, 186, 5, 2, g_vcMuted ? "MUTE" : "MIC", dark, false);
+		}
+		vb_rect(b, 222, 4, 92, 24, C_PANEL2);
+		vb_text_c(b, 268, 8, 2, "SHOW UI", C_CREAM, false);
+		vb_flush(b, g_uiStart);
+		return;
+	}
 
 	/* header */
 	vb_rect(b, 0, 0, 320, 34, C_HDR);
@@ -6116,11 +6249,15 @@ static void ui_build(void)
 		vb_text_c(b, 186, 5, 2, g_vcMuted ? "MUTE" : "MIC", dark, false);
 	}
 	if (eff_scheme() != SCHEME_DUAL) {
-		vb_rect(b, 222, 4, 92, 24, g_menuOpen ? C_PANEL2 : C_YELLOW);
-		vb_text_c(b, 268, 8, 2, g_menuOpen ? "CLOSE" : "MENU", g_menuOpen ? C_CREAM : (Col){ 0.05f, 0.04f, 0.02f, 1.0f }, false);
+		vb_rect(b, 222, 2, 92, 15, g_menuOpen ? C_PANEL2 : C_YELLOW);
+		vb_text_c(b, 268, 5, 1, g_menuOpen ? "CLOSE" : "MENU", g_menuOpen ? C_CREAM : (Col){ 0.05f, 0.04f, 0.02f, 1.0f }, false);
+		vb_rect(b, 222, 18, 92, 15, C_PANEL2);
+		vb_text_c(b, 268, 21, 1, "HIDE UI", C_CREAM, false);
 	} else {
+		vb_rect(b, 222, 3, 92, 18, C_PANEL2);
+		vb_text_c(b, 268, 4, 2, "HIDE UI", C_CREAM, false);
 		snprintf(buf, sizeof(buf), "W %d  L %d", g_wins, g_losses);
-		vb_text(b, 314.0f - (float)text_w(buf, 2), 10, 2, buf, C_CREAM);
+		vb_text(b, 314.0f - (float)text_w(buf, 1), 24, 1, buf, C_CREAM);
 	}
 
 	if (ui_visible()) {
@@ -6326,7 +6463,7 @@ static void return_to_menu(const char *note)
 	g_phase = PH_INTERMISSION;
 	g_msgTimer = 0;
 	g_scene = SC_MENU;
-	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_touchOwner = 0; g_shopOpen = false; grab_clear();
+	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_hideUI = false; g_touchOwner = 0; g_shopOpen = false; grab_clear();
 	snprintf(g_menuNote, sizeof(g_menuNote), "%s", note ? note : "");
 }
 
@@ -6833,6 +6970,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	if (down & KEY_TOUCH) {
 		int px = tp.px, py = tp.py;
 		if (in_mic_button(px, py))      { voice_toggle_mute(); g_touchOwner = 2; }
+		else if (in_hide_button(px, py)) { g_hideUI = !g_hideUI; if (g_hideUI) g_menuOpen = false; g_touchOwner = 2; }
 		else if (in_menu_button(px, py)) { g_menuOpen = !g_menuOpen; g_touchOwner = 2; }
 		else if (ui_visible())          { ui_tap(px, py);          g_touchOwner = 2; }
 		else                            { g_touchOwner = 1; }
