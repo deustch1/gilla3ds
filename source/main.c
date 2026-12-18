@@ -11,6 +11,9 @@
  *             you must hold with BOTH hands and pull your arms apart: the body stretches out
  *             like taffy between your hands, then tears in two (head + chest / belly).
  *             Or swing your arms and LET GO to THROW them like a ball.
+ *             WHERE you grab matters: hold the HEAD in one hand and the body in the other and pull = the head comes off;
+ *             grab an ARM and pull = the arm comes off (they live on, but can never use that arm again);
+ *             body in both hands and pull = they tear in half like before.
  *    Runner:  survive until the timer runs out.
  *    Bots use the same arms / grabbing / ripping as you (a virtual controller), but
  *             their body simply walks: runners always flee, the monster always chases.
@@ -1295,6 +1298,7 @@ static void nt_shutdown(void)                  /* at exit */
 
 static void net_send_rip(int slot);            /* defined with the game sync code below */
 static void net_send_throw(int slot, V3 v);
+static void net_send_arm_rip(int slot, int mask);
 
 /* ---------------------------------------------------------------------------
  *  Procedural textures (RGBA8, Morton-swizzled).  Sizes are 64x64 or smaller.
@@ -2521,6 +2525,7 @@ typedef struct {
 	V3    perp;         /* smoothed elbow bend direction                               */
 	V3    elbow;        /* elbow position (computed once per frame)                    */
 	int   held;         /* monster: actor held by this hand (-1 none)                  */
+	int   part;         /* what part of that actor this hand holds: PART_BODY / PART_HEAD / PART_ARML / PART_ARMR */
 	float y;            /* vertical axis -1..1                                         */
 	bool  contact;      /* hand overlaps a surface                                     */
 	bool  wasContact;
@@ -2561,6 +2566,10 @@ typedef struct {
 	float heldFor;                /* seconds I have been held                    */
 	float fly;                    /* >0: I was thrown and fly like a ball (seconds left) */
 	float gore;                   /* >0: my hands are covered in blood (seconds left) */
+	bool  armOff[2];              /* an arm that was ripped off: [0] = left, [1] = right (it can never be used again) */
+	float armGrace[2];            /* online: ignore "the arm is back" news from the network for this long (s) */
+	float bleed;                  /* >0: the stumps of ripped-off arms still bleed (seconds left) */
+	int   ripPlan, ripArm;        /* bot monster: what it wants to tear off (0 in half, 1 head, 2 an arm) and which arm */
 	/* bot brain */
 	float stun, think, phase, holdT, stuckT, goalAge, nudge, cool, jumpT;
 	int   stuckN, sightT, lastGoal;
@@ -2783,11 +2792,16 @@ static Gib   g_gib[MAX_GIBS];
 typedef struct {
 	V3    p, v, up, hint, axis;     /* up = from the belly end toward the head end; hint = which way the face looks */
 	float ang, spin, life, hold, r;
-	int   skin, kind, holder, hand; /* kind 0 = head + chest, 1 = belly   */
+	int   skin, kind, holder, hand; /* kind 0 = head + chest, 1 = belly, 2 = a head, 3 = chest + belly with a torn neck */
 	float bleed;                    /* seconds it still bleeds */
 	bool  pooled, on;
+	int   hat, face, armsOff;       /* kind 2: its cosmetics; kind 3: which arms the body already lost (bit 0 left, bit 1 right) */
 } Half;
 static Half  g_half[MAX_HALVES];
+/* per kind of half: how far along its "up" it sits from the monster's hand, where its cut is, and its collision radius */
+static const float k_halfHold[4] = { -0.18f, 0.12f, 0.05f, -0.15f };
+static const float k_halfCut[4]  = { -0.17f, 0.105f, -0.14f, 0.24f };
+static const float k_halfR[4]    = { 0.30f, 0.22f, 0.16f, 0.28f };
 static int   g_phase = PH_INTERMISSION, g_round = 0, g_monster = 0;    /* monster: 0 = you, 1..5 = bots */
 static float g_phaseT = 0.0f, g_deadT = 0.0f;
 static int   g_wins = 0, g_losses = 0, g_spawnNode = 0;
@@ -2891,7 +2905,7 @@ static V3 rot_axis(V3 v, V3 k, float ang)
 	return v3add(v3add(v3mul(v, c), v3mul(v3cross(k, v), s)), v3mul(k, v3dot(k, v) * (1.0f - c)));
 }
 
-static void spawn_half(V3 p, V3 up, V3 hint, int skin, int kind, int holder, int hand)
+static Half *spawn_half(V3 p, V3 up, V3 hint, int skin, int kind, int holder, int hand)
 {
 	int slot = 0;
 	for (int i = 0; i < MAX_HALVES; i++) {
@@ -2905,10 +2919,11 @@ static void spawn_half(V3 p, V3 up, V3 hint, int skin, int kind, int holder, int
 	h->p = p; h->up = up; h->hint = hint;
 	h->spin = (frand01() - 0.5f) * 5.0f;
 	h->life = 14.0f; h->hold = HALF_HOLD_T;
-	h->r = (kind == 0) ? 0.30f : 0.22f;
+	h->r = k_halfR[clampi(kind, 0, 3)];
 	h->skin = skin; h->kind = kind; h->holder = holder; h->hand = hand;
 	h->bleed = 7.0f;
 	h->on = true;
+	return h;
 }
 
 /* a half that has just been torn off keeps bleeding from its cut for a few seconds */
@@ -2916,8 +2931,8 @@ static void half_bleed(const Half *h, float rate)
 {
 	if (h->bleed <= 0.0f || frand01() > rate) return;
 	V3 up = rot_axis(h->up, h->axis, h->ang);
-	V3 w = v3add(h->p, v3mul(up, h->kind == 0 ? -0.17f : 0.105f));
-	V3 out = v3mul(up, h->kind == 0 ? -1.0f : 1.0f);
+	V3 w = v3add(h->p, v3mul(up, k_halfCut[h->kind]));
+	V3 out = v3mul(up, (h->kind & 1) ? 1.0f : -1.0f);
 	V3 v = v3add(v3mul(h->v, 0.4f), v3add(v3mul(out, 0.6f), v3((frand01() - 0.5f) * 1.2f, frand01() * 0.6f, (frand01() - 0.5f) * 1.2f)));
 	spawn_drop(w, v, 0.02f + 0.015f * frand01());
 }
@@ -2932,7 +2947,7 @@ static void halves_update(void)
 		if (h->bleed > 0.0f) h->bleed -= DT;
 		if (h->hold > 0.0f) {                                   /* still held up in the monster's hand */
 			h->hold -= DT;
-			V3 target = v3add(g_act[h->holder].hand[h->hand].H, v3mul(h->up, h->kind == 0 ? -0.18f : 0.12f));
+			V3 target = v3add(g_act[h->holder].hand[h->hand].H, v3mul(h->up, k_halfHold[h->kind]));
 			V3 np = v3add(h->p, v3mul(v3sub(target, h->p), 0.5f));
 			h->v = v3clamp(v3mul(v3sub(np, h->p), 1.0f / DT), 12.0f);
 			h->p = np;
@@ -2969,14 +2984,14 @@ static void halves_update(void)
 
 /* torn apart: the cut sprays blood, throws out chunks of meat, organs and bone, and the arms fly off
  * (the two halves are separate, see spawn_half) */
-static void rip_apart(V3 c, V3 away, int skin)
+static void rip_apart(V3 c, V3 away, int skin, bool armGibs)
 {
 	for (int i = 0; i < 16; i++) {
 		V3 v = v3((frand01() - 0.5f) * 4.5f + away.x * 1.5f, 1.2f + frand01() * 3.2f, (frand01() - 0.5f) * 4.5f + away.z * 1.5f);
 		V3 o = v3((frand01() - 0.5f) * 0.3f, (frand01() - 0.5f) * 0.3f, (frand01() - 0.5f) * 0.3f);
 		int shape;
 		float r;
-		if (i < 2)       { shape = 1; r = 0.10f; }                          /* 2 arms */
+		if (i < 2 && armGibs) { shape = 1; r = 0.10f; }                          /* 2 arms */
 		else if (i < 5)  { shape = 4; r = 0.08f + 0.05f * frand01(); }      /* 3 organs */
 		else if (i < 8)  { shape = 3; r = 0.05f + 0.03f * frand01(); }      /* 3 bone shards */
 		else             { shape = 2; r = 0.04f + 0.05f * frand01(); }      /* 8 chunks of meat */
@@ -3452,7 +3467,7 @@ static void balls_update(const GameInput *in)
 		Ball *b = &g_ball[i];
 		if (b->held) {
 			int h = b->hand;
-			bool wants = me->alive && (in->grabA || in->grabH[h]);
+			bool wants = me->alive && !me->armOff[h] && (in->grabA || in->grabH[h]);
 			if (!wants) {                                              /* let go while swinging = THROW */
 				b->held = false;
 				b->mine = true;
@@ -3474,7 +3489,7 @@ static void balls_update(const GameInput *in)
 			else { b->p = v3add(b->p, v3mul(b->v, DT)); ball_aim(b, b->ax); continue; }
 		} else {
 			for (int h = 0; h < 2; h++) {
-				if (used[h] || !me->alive || !(in->grabA || in->grabH[h]) || me->hand[h].held >= 0) continue;
+				if (used[h] || !me->alive || me->armOff[h] || !(in->grabA || in->grabH[h]) || me->hand[h].held >= 0) continue;
 				if (v3len(v3sub(me->hand[h].H, b->p)) >= BALL_GRAB_R) continue;
 				b->held = true; b->hand = h; b->mine = true; b->hv = v3(0, 0, 0); b->v = v3(0, 0, 0);
 				b->p = me->hand[h].H; b->sendT = 1.0f;
@@ -3516,12 +3531,195 @@ static void release_hand(Actor *m, int h)
 	}
 }
 
+/* ---------------------------------------------------------------------------
+ *  WHERE you grab decides what tears.  Every hand that holds somebody remembers which PART it holds:
+ *     PART_BODY  chest / belly      PART_HEAD  the head      PART_ARML / PART_ARMR  their left / right arm
+ *  Pulling a held person apart with both hands then does:
+ *     a HEAD in either hand ........ the head comes off (that person dies)
+ *     an ARM in one or both hands .. that arm / those arms come off (they live on but can never use them again)
+ *     BODY in both hands ........... the body tears in half (that person dies)
+ * ------------------------------------------------------------------------- */
+enum { PART_BODY, PART_HEAD, PART_ARML, PART_ARMR };
+enum { RIP_HALVES, RIP_HEAD, RIP_ARMS };
+
+static int rip_kind(int pl, int pr, int *armMask)      /* armMask: bit 0 = their left arm, bit 1 = their right arm */
+{
+	*armMask = 0;
+	if (pl == PART_HEAD || pr == PART_HEAD) return RIP_HEAD;
+	if (pl >= PART_ARML) *armMask |= 1 << (pl - PART_ARML);
+	if (pr >= PART_ARML) *armMask |= 1 << (pr - PART_ARML);
+	return *armMask ? RIP_ARMS : RIP_HALVES;
+}
+
+/* which part of victim v is the monster's hand h nearest to? (arms that are already gone can not be picked) */
+static int pick_part(const Actor *m, int h, const Actor *v)
+{
+	V3 p = m->hand[h].H;
+	V3 fw = yaw_rot(v3(0, 0, 1), v->yaw);
+	V3 headC = v3add(v->pos, v3add(v3(0, 0.19f, 0), v3mul(fw, 0.09f)));
+	V3 bodyC = v3add(v->pos, v3(0, -0.20f, 0));
+	int best = PART_BODY;
+	float bd = v3len(v3sub(p, bodyC)) - 0.30f;
+	float dh = v3len(v3sub(p, headC)) - 0.20f;
+	if (dh < bd) { best = PART_HEAD; bd = dh; }
+	for (int s = 0; s < 2; s++) {
+		if (v->armOff[s]) continue;
+		const Hand *vh = &v->hand[s];
+		V3 sh = shoulder_pos(v, s);
+		float d = v3len(v3sub(p, vh->H));
+		d = fminf(d, v3len(v3sub(p, vh->elbow)));
+		d = fminf(d, v3len(v3sub(p, v3mul(v3add(vh->H, vh->elbow), 0.5f))));
+		d = fminf(d, v3len(v3sub(p, v3mul(v3add(sh, vh->elbow), 0.5f))));
+		d -= 0.10f;
+		if (d < bd) { best = PART_ARML + s; bd = d; }
+	}
+	return best;
+}
+
+/* an arm of actor vi comes off (does nothing if it is already gone): it flies away, blood sprays from the shoulder */
+static void arm_off(int vi, int s, V3 at, V3 away)
+{
+	Actor *v = &g_act[vi];
+	if (s < 0 || s > 1 || v->armOff[s]) return;
+	v->armOff[s] = true;
+	v->bleed = 8.0f;
+	V3 sh = shoulder_pos(v, s);
+	spawn_gib(at, v3((frand01() - 0.5f) * 3.0f + away.x * 2.0f, 2.0f + frand01() * 2.5f, (frand01() - 0.5f) * 3.0f + away.z * 2.0f), 0.10f, v->skin, 1);
+	for (int i = 0; i < 18; i++) {
+		V3 vel = v3((frand01() - 0.5f) * 4.0f + away.x, 0.5f + frand01() * 3.0f, (frand01() - 0.5f) * 4.0f + away.z);
+		V3 o = v3((frand01() - 0.5f) * 0.1f, (frand01() - 0.5f) * 0.1f, (frand01() - 0.5f) * 0.1f);
+		spawn_drop(v3add(sh, o), vel, 0.02f + 0.02f * frand01());
+	}
+	{
+		float gy;
+		V3 gn, q = v3(sh.x, v->pos.y, sh.z);
+		if (ground_below(q, &gy, &gn)) spawn_decal(v3(q.x, gy, q.z), gn, 0.35f, 0.7f, 0.2f);
+	}
+	sfx_play(SFX_SPLAT, vi == 0 ? NULL : &v->pos, 0.8f, 1.05f + 0.10f * frand01());
+	if (vi == 0) {
+		g_hurt = fmaxf(g_hurt, 0.6f);
+		g_shake = fmaxf(g_shake, 0.8f);
+		g_splat = fmaxf(g_splat, 0.7f);
+		set_msg(s == 0 ? "YOUR LEFT ARM WAS RIPPED OFF!" : "YOUR RIGHT ARM WAS RIPPED OFF!", 150);
+	} else {
+		g_shake = fmaxf(g_shake, 0.3f);
+	}
+}
+
+/* every step for an actor that lost an arm: that arm just hangs as a stump at the shoulder and does nothing */
+static void arm_stump(Actor *a, int h)
+{
+	Hand *hd = &a->hand[h];
+	if (hd->held >= 0) release_hand(a, h);
+	hd->L = v3(0, 0, 0);
+	hd->Lv = v3(0, 0, 0);
+	hd->vrel = v3(0, 0, 0);
+	hd->launch = v3(0, 0, 0);
+	hd->cmdHeld = v3(0, 0, 0);
+	hd->H = shoulder_pos(a, h);
+	hd->anchor = hd->H;
+	hd->elbow = hd->H;
+	hd->contact = hd->wasContact = hd->pushing = hd->grabbed = hd->engaged = hd->wasEngaged = false;
+}
+
+/* the monster pulled arm(s) off a held person (this is the monster's own game doing it) */
+static void rip_arms(int vi, int by, int mask, V3 away)
+{
+	Actor *v = &g_act[vi];
+	Actor *m = &g_act[by];
+	for (int s = 0; s < 2; s++) {
+		if (!((mask >> s) & 1) || v->armOff[s]) continue;
+		V3 at = shoulder_pos(v, s);
+		for (int h = 0; h < 2; h++)
+			if (m->hand[h].held == vi && m->hand[h].part == PART_ARML + s) at = m->hand[h].H;
+		arm_off(vi, s, at, away);
+		v->armGrace[s] = 1.5f;
+	}
+	v->throwVel = v3(0, 0, 0);                         /* letting go of the arm must not throw the person */
+	for (int h = 0; h < 2; h++) {
+		if (m->hand[h].held != vi || m->hand[h].part < PART_ARML) continue;
+		if ((mask >> (m->hand[h].part - PART_ARML)) & 1) release_hand(m, h);
+	}
+	v->tear = 0.0f;
+	v->tearBase = 1e9f;
+	v->injured = false;
+	m->gore = 14.0f;                                    /* the monster's hands stay bloody for a while */
+}
+
+/* once per step: the stumps of ripped-off arms keep dripping for a few seconds (and the online "ignore" timers run down) */
+static void arms_bleed(void)
+{
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		Actor *a = &g_act[e];
+		for (int s = 0; s < 2; s++) if (a->armGrace[s] > 0.0f) a->armGrace[s] -= DT;
+		if (!a->alive || a->bleed <= 0.0f) continue;
+		a->bleed -= DT;
+		if (g_quality >= 2) continue;
+		for (int s = 0; s < 2; s++) {
+			if (!a->armOff[s] || frand01() > (a->bleed > 4.0f ? 0.25f : 0.08f)) continue;
+			V3 out = yaw_rot(v3(s == 0 ? -1.0f : 1.0f, 0.0f, 0.0f), a->yaw);
+			V3 vel = v3(out.x + (frand01() - 0.5f) * 0.8f, 0.3f + frand01() * 0.8f, out.z + (frand01() - 0.5f) * 0.8f);
+			spawn_drop(shoulder_pos(a, s), vel, 0.02f);
+		}
+	}
+}
+
+/* a bot monster decides, when it catches somebody, what it wants to tear off */
+static void bot_plan(Actor *b, const Actor *v)
+{
+	int r = rand() % 100;
+	b->ripPlan = (r < 40) ? 0 : ((r < 75) ? 1 : 2);
+	b->ripArm = v->armOff[0] ? 1 : (v->armOff[1] ? 0 : (rand() & 1));
+	if (b->ripPlan == 2 && v->armOff[0] && v->armOff[1]) b->ripPlan = 0;
+}
+
+static int bot_part(const Actor *b, int h, const Actor *v)
+{
+	if (h == 0) {
+		if (b->ripPlan == 1) return PART_HEAD;
+		if (b->ripPlan == 2 && !v->armOff[b->ripArm]) return PART_ARML + b->ripArm;
+	}
+	return PART_BODY;
+}
+
+/* A HEAD in one hand, something else in the other, pulled apart: the head comes off.  Returns false when this
+ * rip is not a head rip (then rip_actor tears the body in half instead). */
+static bool rip_head_split(int vi, int by, V3 away)
+{
+	const Actor *m = &g_act[by];
+	Actor *v = &g_act[vi];
+	int pl = (m->hand[0].held == vi) ? m->hand[0].part : PART_BODY;
+	int pr = (m->hand[1].held == vi) ? m->hand[1].part : PART_BODY;
+	int ak;
+	if (rip_kind(pl, pr, &ak) != RIP_HEAD) return false;
+	int hh = (pl == PART_HEAD) ? 0 : 1;                 /* the hand that holds the head */
+	V3 hHead = m->hand[hh].H, hBody = m->hand[1 - hh].H;
+	V3 u = v3sub(hHead, hBody);
+	u = (v3len(u) > 0.2f) ? v3norm(u) : v3(0, 1, 0);    /* from the body toward the head */
+	V3 hint = v3sub(m->pos, v->pos);
+	hint.y = 0.0f;
+	hint = (v3len(hint) > 0.05f) ? v3norm(hint) : yaw_rot(v3(0, 0, -1), v->yaw);
+	Half *hd = spawn_half(v3add(hHead, v3mul(u, 0.04f)), u, hint, v->skin, 2, by, hh);
+	hd->hat = v->hat;
+	hd->face = v->face;
+	Half *bd = spawn_half(v3sub(hBody, v3mul(u, 0.10f)), u, hint, v->skin, 3, by, 1 - hh);
+	bd->armsOff = (v->armOff[0] ? 1 : 0) | (v->armOff[1] ? 2 : 0);
+	rip_apart(v3mul(v3add(hHead, hBody), 0.5f), away, v->skin, false);
+	V3 neck = v3add(hBody, v3mul(u, 0.10f));
+	for (int i = 0; i < 24; i++) {                      /* the neck sprays */
+		V3 vel = v3add(v3mul(u, 2.0f + 3.0f * frand01()), v3((frand01() - 0.5f) * 2.2f, frand01() * 1.5f, (frand01() - 0.5f) * 2.2f));
+		spawn_drop(neck, vel, 0.02f + 0.02f * frand01());
+	}
+	g_act[by].gore = 14.0f;
+	return true;
+}
+
 static void rip_actor(int vi, int by, V3 away)
 {
 	Actor *v = &g_act[vi];
 	if (!v->alive) return;
 	sfx_play(SFX_SPLAT, vi == 0 ? NULL : &v->pos, 1.0f, 0.95f + 0.10f * frand01());
-	{                                       /* the body tears in two: each half stays in one of the monster's hands for a moment */
+	if (!rip_head_split(vi, by, away)) { /* the body tears in two: each half stays in one of the monster's hands for a moment */
 		const Actor *m = &g_act[by];
 		V3 ha = m->hand[0].H, hb = m->hand[1].H;
 		V3 u = v3sub(ha, hb);
@@ -3531,7 +3729,7 @@ static void rip_actor(int vi, int by, V3 away)
 		hint = (v3len(hint) > 0.05f) ? v3norm(hint) : yaw_rot(v3(0, 0, -1), v->yaw);
 		spawn_half(v3sub(ha, v3mul(u, 0.18f)), u, hint, v->skin, 0, by, 0);
 		spawn_half(v3add(hb, v3mul(u, 0.12f)), u, hint, v->skin, 1, by, 1);
-		rip_apart(v3mul(v3add(ha, hb), 0.5f), away, v->skin);
+		rip_apart(v3mul(v3add(ha, hb), 0.5f), away, v->skin, true);
 		g_act[by].gore = 14.0f;                  /* the monster's hands stay bloody for a while */
 	}
 	v->alive = false;
@@ -3705,6 +3903,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	const float vmax = HAND_MAX_SPEED * a->aspeed;
 	const float yrate = Y_RATE * a->aspeed;
 	const bool autoReset = (e == 0) && eff_autoReset();
+	for (int h = 0; h < 2; h++) if (a->armOff[h]) arm_stump(a, h);      /* a ripped-off arm: nothing to use any more */
 
 	a->yaw = wrap_pi(a->yaw + dyaw);
 	a->pitch = clampf(a->pitch + dpitch, -1.50f, 1.50f);
@@ -3730,6 +3929,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	 *    changes are ignored and the arm glides to the target (smoothed). */
 	for (int h = 0; h < 2; h++) {
 		Hand *hd = &a->hand[h];
+		if (a->armOff[h]) continue;
 		{
 			if (in->useY) {
 				hd->y += clampf(in->yset[h] - hd->y, -yrate * dt, yrate * dt);
@@ -3751,6 +3951,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	 *    A hand that is gripping a surface stays locked on its anchor. */
 	for (int h = 0; h < 2; h++) {
 		Hand *hd = &a->hand[h];
+		if (a->armOff[h]) continue;
 		hd->wasContact = hd->contact;
 		if (hd->grabbed) {
 			hd->H = hd->anchor;
@@ -3778,6 +3979,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	 *    (holding is harmless).  Everyone: hang on a touched surface. */
 	for (int h = 0; h < 2; h++) {
 		Hand *hd = &a->hand[h];
+		if (a->armOff[h]) continue;
 		bool wants = in->grabA || in->grabH[h];
 		if (hd->held >= 0) {
 			if (!g_act[hd->held].alive || !wants || !a->monster) release_hand(a, h);
@@ -3797,6 +3999,11 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 				if (vv->holder != e) { vv->fly = 0.0f; vv->heldFor = 0.0f; vv->throwVel = v3(0, 0, 0); }   /* a new catch (a 2nd hand on the same runner keeps its hold) */
 				hd->held = best;
 				vv->holder = e;
+				if (e == 0) hd->part = pick_part(a, h, vv);                   /* where your hand is decides what you hold */
+				else {                                                         /* a bot decides what it wants to tear off when it makes the catch */
+					if (a->hand[1 - h].held != best) bot_plan(a, vv);
+					hd->part = bot_part(a, h, vv);
+				}
 			}
 		}
 		if (!wants || hd->held >= 0) hd->grabbed = false;
@@ -3841,10 +4048,18 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 			}
 			if (prog >= 1.0f) {
 				V3 away = v3norm(v3sub(v->pos, a->pos));
-				rip_actor(vi, e, away);
-				if (g_online && e == 0) net_send_rip(vi);
-				if (e == 0) wallet_add(COINS_KILL);
-				a->stun = 0.8f;
+				int ak, kind = rip_kind(a->hand[0].part, a->hand[1].part, &ak);
+				if (kind == RIP_ARMS && (ak & ~((v->armOff[0] ? 1 : 0) | (v->armOff[1] ? 2 : 0))) == 0) kind = RIP_HALVES;   /* those arms are gone already */
+				if (kind == RIP_ARMS) {                                  /* an arm (or two) comes off, the person lives on */
+					rip_arms(vi, e, ak, away);
+					if (g_online && e == 0) net_send_arm_rip(vi, ak);
+					a->stun = 0.5f;
+				} else {                                                 /* the head comes off, or the body tears in half */
+					rip_actor(vi, e, away);
+					if (g_online && e == 0) net_send_rip(vi);
+					if (e == 0) wallet_add(COINS_KILL);
+					a->stun = 0.8f;
+				}
 			}
 		} else {
 			v->tearBase = 1e9f;
@@ -3864,6 +4079,11 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	/* X = JUMP: only from a floor-like surface, never while held, thrown or stunned */
 	if (in->jump && a->ground && a->holder < 0 && a->fly <= 0.0f && a->stun <= 0.0f && a->jumpT <= 0.0f) {
 		a->vel.y = JUMP_SPEED;
+		if (a->armOff[0] && a->armOff[1] && !in->kin) {            /* no arms at all: all you can do is hop forward like a bean */
+			V3 fw = yaw_rot(v3(0, 0, 1), a->yaw);
+			a->vel.x += fw.x * 3.0f;
+			a->vel.z += fw.z * 3.0f;
+		}
 		a->jumpT = JUMP_LOCK_T;
 		a->ground = false;
 	}
@@ -4397,6 +4617,7 @@ static struct {
 	bool  welcomed, gotSnap, full;
 	int   round;
 	float holdGrace;            /* ignore "you are held" for a moment after a throw */
+	float armIgnore;            /* ignore "arm ripped off" news in other players' poses for a moment after a round starts */
 	float sendT, pingT;
 	int   ping;                 /* ms                                             */
 	u64   pingSentAt;
@@ -4502,6 +4723,7 @@ static int net_spawn_node(int seed, int id)
 static void net_begin_round(int round, int monId, int seed, int aliveM, bool inGame)
 {
 	g_round = round;
+	g_net.armIgnore = 0.6f;
 	grab_clear();
 	g_zone = inGame ? 0 : 1;                       /* round = backrooms, everything else = hangout */
 	g_quality = 0; g_slowFrames = 0;
@@ -4549,6 +4771,15 @@ static void net_apply_pose(int s, const u8 *p)
 	a->reach = fmaxf(0.5f, (float)p[2] * 0.01f);
 	a->hand[0].grabbed = (p[0] & 1) != 0;
 	a->hand[1].grabbed = (p[0] & 2) != 0;
+	a->hand[0].part = (p[0] >> 2) & 3;                          /* which part of its victim each hand holds */
+	a->hand[1].part = (p[0] >> 4) & 3;
+	if (g_net.armIgnore <= 0.0f) {                               /* arms that player lost (bits 6 and 7) */
+		for (int q = 0; q < 2; q++) {
+			bool off = (p[0] & (0x40 << q)) != 0;
+			if (off && !a->armOff[q]) arm_off(s, q, shoulder_pos(a, q), v3(0, 0, 0));
+			else if (!off && a->armOff[q] && a->armGrace[q] <= 0.0f) a->armOff[q] = false;
+		}
+	}
 	int hl = p[3], hr = p[4];
 	float tear = (float)p[5] / 255.0f, stretch = fmaxf(1.0f, (float)p[6] / 50.0f);
 	r->pos = v3(get_i16(p + 8, 100.0f), get_i16(p + 10, 100.0f), get_i16(p + 12, 100.0f));
@@ -4647,6 +4878,15 @@ static void net_send_throw(int slot, V3 v)
 	nt_send_event(m, 8);
 }
 
+/* the monster tells ONE victim that arm(s) came off.  It travels as a special 'H' message (a throw whose x speed is
+ * 327.67 m/s, which no real throw ever has) so the server does not need to change.  Everybody else learns it from the
+ * victim's own pose (bits 6 and 7 of its first byte). */
+static void net_send_arm_rip(int slot, int mask)
+{
+	u8 m[8] = { 'H', (u8)net_id_of_slot(slot), 0xFF, 0x7F, (u8)(mask & 3), 0, 0, 0 };
+	nt_send_event(m, 8);
+}
+
 static void net_send_balls(void)
 {
 	if (!balls_active()) return;
@@ -4688,6 +4928,10 @@ static void net_send_my_pose(void)
 	u8 *p = m + 1;
 	const Actor *a = &g_act[0];
 	p[0] = (u8)((a->hand[0].grabbed ? 1 : 0) | (a->hand[1].grabbed ? 2 : 0));
+	for (int h = 0; h < 2; h++)                                 /* what my hands hold (bits 2-5) and which arms I lost (bits 6-7) */
+		if (a->hand[h].held >= 0) p[0] |= (u8)((a->hand[h].part & 3) << (2 + 2 * h));
+	if (a->armOff[0]) p[0] |= 0x40;
+	if (a->armOff[1]) p[0] |= 0x80;
 	p[1] = (u8)(a->skin % 6);
 	p[2] = (u8)clampf(ARM_REACH * st_reach() * 100.0f + 0.5f, 0.0f, 255.0f);
 	int hid[2] = { 255, 255 };
@@ -5118,6 +5362,11 @@ static void net_handle(const u8 *m, int len)
 	case 'H':                                          /* the monster threw somebody */
 		if (len >= 8 && g_net.gotSnap && m[1] == g_net.myId && g_act[0].alive) {
 			Actor *me = &g_act[0];
+			if ((s16)(u16)(m[2] | (m[3] << 8)) == 32767) {           /* not a throw: the monster ripped off one or both of my arms */
+				V3 away = (g_monster > 0) ? v3norm(v3sub(me->pos, g_act[g_monster].pos)) : v3(0, 0, 0);
+				for (int q = 0; q < 2; q++) if ((m[4] >> q) & 1) arm_off(0, q, shoulder_pos(me, q), away);
+				break;
+			}
 			me->holder = -1;
 			me->tear = 0.0f;
 			me->vel = v3(get_i16(m + 2, 100.0f), get_i16(m + 4, 100.0f), get_i16(m + 6, 100.0f));
@@ -5160,6 +5409,7 @@ static void net_frame(float dt)
 	if (g_nt.state != NETS_ONLINE || g_net.myId < 0 || !g_net.gotSnap) return;
 	voice_frame();
 	if (g_net.holdGrace > 0.0f) g_net.holdGrace -= dt;
+	if (g_net.armIgnore > 0.0f) g_net.armIgnore -= dt;
 	g_net.sendT -= dt;
 	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); net_send_balls(); }
 	if (g_zone == 1 && g_act[0].alive) {                         /* the portal to the monster game */
@@ -5221,6 +5471,7 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 	}
 	gibs_update();
 	halves_update();
+	arms_bleed();
 	if (g_online) net_round_tick(); else round_update();
 	if (g_act[0].alive && g_act[0].holder >= 0) {        /* you are being held */
 		g_hurt = fmaxf(g_hurt, g_act[0].tear);
@@ -5580,6 +5831,9 @@ static void hud_build(void)
 		snprintf(buf, sizeof(buf), "GRAB ON:%s%s", g_grabTog[0] ? " LEFT" : "", g_grabTog[1] ? " RIGHT" : "");
 		vb_text_sh(b, 8, hang ? 38 : 48, 1, buf, C_YELLOW);
 	}
+	if (!dead && (me->armOff[0] || me->armOff[1])) {                                    /* you lost an arm */
+		vb_text_sh(b, 8, 58, 1, (me->armOff[0] && me->armOff[1]) ? "NO ARMS - JUMP TO HOP" : (me->armOff[0] ? "NO LEFT ARM" : "NO RIGHT ARM"), C_RED);
+	}
 	if (g_coinPop > 0.0f) {                                                            /* "+10 COINS" after a win or a kill */
 		snprintf(buf, sizeof(buf), "+%d COINS", g_coinPopN);
 		vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 26, 2, buf, C_YELLOW);
@@ -5670,6 +5924,14 @@ static void hud_build(void)
 			} else {
 				vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH A + B TO RIP", C_CREAM, true);
 				vb_text_c(b, 200, 198, 1, "OR SWING AND LET GO TO THROW", C_YELLOW, true);
+			}
+			{                                                           /* what pulling apart will do, from where you hold */
+				int ak, kind = rip_kind(me->hand[0].held == vi ? me->hand[0].part : PART_BODY, me->hand[1].held == vi ? me->hand[1].part : PART_BODY, &ak);
+				const char *lab = !both ? "HOLD WITH BOTH HANDS TO TEAR"
+				                : (kind == RIP_HEAD ? "TEARING: THE HEAD COMES OFF"
+				                : (kind == RIP_ARMS ? (ak == 3 ? "TEARING: BOTH ARMS COME OFF" : (ak == 1 ? "TEARING: THEIR LEFT ARM COMES OFF" : "TEARING: THEIR RIGHT ARM COMES OFF"))
+				                : "TEARING: THEY RIP IN HALF"));
+				vb_text_c(b, 200, 166, 1, lab, C_GREEN, true);
 			}
 			vb_bar(b, 100, 216, 200, 9, g_act[vi].tear, C_RED);
 		}
@@ -6907,6 +7169,8 @@ static void actor_pose(const Actor *a, int e, Pose *pz)
 	V3 u = v3sub(m->hand[0].H, m->hand[1].H);
 	if (v3len(u) < 0.2f) return;
 	u = v3norm(u);
+	if (m->hand[1].held == e && m->hand[1].part == PART_HEAD && !(m->hand[0].held == e && m->hand[0].part == PART_HEAD))
+		u = v3mul(u, -1.0f);                                         /* the head stretches toward the hand that holds it */
 	V3 hint = v3sub(m->pos, a->pos);
 	hint.y = 0.0f;                                                   /* the face keeps looking at the monster */
 	hint = (v3len(hint) > 0.05f) ? v3norm(hint) : pz->f;
@@ -7085,6 +7349,14 @@ static void draw_actor(const M4 *vp, int e)
 	/* arms and fists */
 	for (int h = 0; h < 2; h++) {
 		V3 S = v3add(shoulder_pos(a, h), pz.arm[h]), E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
+		if (a->armOff[h]) {                                     /* ripped off: just a bloody stump at the shoulder */
+			if (!self) {
+				static const float stump[4] = { 0.70f, 0.04f, 0.05f, 1.0f };
+				draw_sphere(vp, S, 0.088f * k, 2, fur, k_white);
+				draw_sphere(vp, v3add(S, v3mul(pz.r, (h == 0 ? -0.06f : 0.06f) * k)), 0.065f * k, 2, T_WHITE, stump);
+			}
+			continue;
+		}
 		float fist = a->hand[h].grabbed ? 0.85f : 1.0f;
 		if (tier == 0) {
 			if (!self) draw_sphere(vp, S, 0.088f * k, 2, fur, k_white);                   /* shoulder */
@@ -7119,6 +7391,7 @@ static void draw_actor_overlay(const M4 *vp, int e)
 	const float hk = k;
 	for (int h = 0; h < 2; h++) {
 		V3 S = v3add(shoulder_pos(a, h), pz.arm[h]), E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
+		if (a->armOff[h]) continue;
 		if (a->gore > 0.0f) {                               /* blood on the hands and forearms after a rip */
 			float bt[4] = { 0.50f, 0.02f, 0.03f, clampf(a->gore / 3.0f, 0.0f, 1.0f) * 0.75f };
 			draw_sphere(vp, H, HAND_R * 1.15f * hk * 1.09f, lod_at(H, 1), T_WHITE, bt);
@@ -7168,6 +7441,35 @@ static void draw_half(const M4 *vp, const Half *h)
 		}
 		V3 hc = v3add(v3add(h->p, v3mul(up, 0.34f * sc)), v3mul(f, 0.09f * sc));
 		draw_head(vp, hc, r, up, f, v3(sc, sc, sc), 1.0f, tier, false, fur, 0, 0);
+	} else if (h->kind == 2) {                                   /* a head torn off at the neck */
+		draw_head(vp, h->p, r, up, f, v3(sc, sc, sc), 1.0f, tier, false, fur, h->hat, h->face);
+		V3 wc = v3sub(h->p, v3mul(up, 0.14f * sc));
+		draw_ell(vp, wc, r, up, f, 0.10f * sc, 0.03f * sc, 0.09f * sc, 2, T_WHITE, wound);
+		if (tier < 2) {
+			draw_ell(vp, v3sub(wc, v3mul(up, 0.012f * sc)), r, up, f, 0.07f * sc, 0.03f * sc, 0.06f * sc, 2, T_WHITE, meat);
+			draw_ell(vp, v3sub(wc, v3mul(up, 0.022f * sc)), r, up, f, 0.022f * sc, 0.03f * sc, 0.022f * sc, 2, T_WHITE, boneT);
+			V3 g1 = v3add(wc, v3add(v3(0, -0.11f * sc, 0), sway));
+			draw_limb_e(vp, wc, g1, 0.045f * sc, 2, T_WHITE, gut);
+		}
+	} else if (h->kind == 3) {                                   /* chest + belly with a torn neck (and the arms it still has) */
+		const int bt = (tier == 0) ? 1 : 2;
+		draw_ell(vp, v3add(h->p, v3mul(up, 0.065f * sc)), r, up, f, 0.29f * sc, 0.19f * sc, 0.19f * sc, bt, fur, k_white);
+		draw_ell(vp, v3sub(h->p, v3mul(up, 0.065f * sc)), r, up, f, 0.23f * sc, 0.10f * sc, 0.20f * sc, bt, fur, k_white);
+		V3 wc = v3add(h->p, v3mul(up, 0.245f * sc));
+		draw_ell(vp, wc, r, up, f, 0.11f * sc, 0.035f * sc, 0.10f * sc, 2, T_WHITE, wound);
+		if (tier < 2) {
+			draw_ell(vp, v3add(wc, v3mul(up, 0.012f * sc)), r, up, f, 0.08f * sc, 0.03f * sc, 0.07f * sc, 2, T_WHITE, meat);
+			draw_ell(vp, v3add(wc, v3mul(up, 0.05f * sc)), r, up, f, 0.022f * sc, 0.06f * sc, 0.022f * sc, 2, T_WHITE, boneT);
+		}
+		for (int s = 0; s < 2; s++) {
+			if ((h->armsOff >> s) & 1) continue;
+			V3 S = v3add(v3add(h->p, v3mul(up, 0.095f * sc)), v3mul(r, (s ? 0.24f : -0.24f) * sc));
+			V3 E = v3add(S, v3add(v3mul(up, -0.28f * sc), v3add(v3mul(r, (s ? 0.06f : -0.06f) * sc), sway)));
+			V3 H = v3add(E, v3add(v3mul(up, -0.26f * sc), v3mul(sway, -1.0f)));
+			draw_limb_e(vp, S, E, 0.115f * sc, 2, fur, k_white);
+			draw_limb_e(vp, E, H, 0.100f * sc, 2, fur, k_white);
+			draw_sphere(vp, H, HAND_R * 1.15f * sc, 2, fur, k_white);
+		}
 	} else {
 		draw_ell(vp, h->p, r, up, f, 0.25f * sc, 0.12f * sc, 0.22f * sc, tier == 0 ? 1 : 2, fur, k_white);
 		V3 wc = v3add(h->p, v3mul(up, 0.105f * sc));
@@ -7307,7 +7609,7 @@ static void render_scene(void)
 
 	/* drop shadows under bodies and your hands (blended, no depth writes) */
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-	if (g_act[0].alive) for (int h = 0; h < 2; h++) draw_shadow(&vp, g_act[0].hand[h].H, 0.16f, 0.55f);
+	if (g_act[0].alive) for (int h = 0; h < 2; h++) if (!g_act[0].armOff[h]) draw_shadow(&vp, g_act[0].hand[h].H, 0.16f, 0.55f);
 	if (g_quality < 2)
 		for (int i = 0; i < NUM_ACTORS; i++)
 			if (g_act[i].alive && v3len(v3sub(g_act[i].pos, g_camEye)) < 24.0f) draw_shadow(&vp, g_act[i].pos, 0.35f, 0.6f);
