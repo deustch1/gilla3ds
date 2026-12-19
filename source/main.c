@@ -62,8 +62,8 @@
  *    Scheme 2 PAD+TOUCH   : Circle Pad = left hand, touch screen = right hand
  *    Scheme 3 ALT-TOUCH   : touch LEFT half = left hand, RIGHT half = right hand
  *    L / ZL = left hand up / down     R / ZR = right hand up / down
- *    A ................... RIGHT hand grab: press once to grab, press again to let go
- *    B ................... LEFT hand grab: press once to grab, press again to let go
+ *    L + ZL together (or within a few frames) = LEFT hand grab toggle (the arm does not move); R + ZR = RIGHT hand
+ *    (old 3DS: L / R hold that hand down; a press also toggles grab if something is in reach).  A / B only grab in the walking styles.
  *                          (grab = hang on a surface, pick up a football, or (monster) hold a runner)
  *    Y ................... toggle arm mode (on the shop mat: open the shop)      START ... pause menu (OFFLINE: RESPAWN is in there)
  *    Touch screen ........ settings menu (in touch schemes tap SETTINGS / CLOSE)
@@ -79,8 +79,8 @@
  *
  *  OLD 3DS (O3DS) MODE   (auto-detected, or force it: menu > INPUT > CONSOLE)
  *    An old 3DS has no C-Stick and no ZL / ZR, so in this mode:
- *    Circle Pad / touch screen aim the hands, L = left hand DOWN, R = right hand DOWN,
- *    arm AUTO-RESET is always on (hands rest at the ready height), A / B = grab (toggle).
+ *    Circle Pad / touch screen aim the hands, L = left hand DOWN, R = right hand DOWN (a press near something grabbable
+ *    also toggles that hand's grab), arm AUTO-RESET is always on (hands rest at the ready height).
  *    The menu only shows the settings an old 3DS can actually use.
  *
  *  WORLD UNITS: 1.0 = 1 metre.  +Y is up.  Yaw 0 looks toward -Z.
@@ -479,6 +479,7 @@ static void load_game(void)
 enum { SC_MENU, SC_CONNECT, SC_GAME };
 static int  g_scene = SC_MENU;
 static char g_menuNote[80] = "";             /* a message shown on the start menu */
+static char g_playerName[16] = "";           /* the name you chose: it floats above your head for everybody online (max 12 letters) */
 static bool g_paused = false;                /* the pause menu is open (in a game, online or offline) */
 static bool g_infoOpen = false;              /* the NETWORK INFO screen is open (menu, connect screen or pause menu) */
 static bool g_hideUI = false;                /* the HIDE UI button: no text / menus on either screen */
@@ -1068,6 +1069,7 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 	 *    (One thread does all the secure-link calls, so reading and writing never get in each other's way.) */
 	NT_SET(NETS_ONLINE, "CONNECTED");
 	wasOnline = true;
+	u64 lastTx = osGetTime();
 	g_nt.lastRx = (u32)osGetTime();
 	if (g_nt.gen == gen) { g_ntBest = method; nt_log_set(method, NL_OK, "CONNECTED"); }
 	for (;;) {
@@ -1105,6 +1107,13 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 			if (n <= 0) break;
 			int fl = ws_make_frame(txb, msg, n, 2);
 			if (nt_c_write(&c, txb, fl) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
+			lastTx = osGetTime();
+		}
+		if (osGetTime() - lastTx > 2000) {                      /* nothing sent for a while (the keyboard is open?): say hello so the server keeps us */
+			static const u8 ka[3] = { 'p', 0xFF, 0xFF };
+			int fl = ws_make_frame(txb, ka, 3, 2);
+			if (nt_c_write(&c, txb, fl) < 0) NT_FAIL("CONNECTION LOST (SENDING)");
+			lastTx = osGetTime();
 		}
 
 		/* receive: take what has arrived, then cut it into WebSocket frames */
@@ -2295,6 +2304,7 @@ typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 
 #define MAX_STATIC_VERTS 13000
 #define HUD_VERTS        6400
+#define NAME_VERTS       1100        /* floating player names (world space, rewritten every frame) */
 #define UI_VERTS         4600
 static Vertex g_cpuVerts[MAX_STATIC_VERTS];
 static int    g_nVerts;
@@ -2304,7 +2314,7 @@ static int    g_signStart[2], g_signCount[2];
 static int    g_cubeStart, g_quadStart, g_ringStart;
 static int    g_faceStart, g_faceCount;               /* the face patch drawn on the front of every head */
 static int    g_sphereStart[3], g_sphereCount[3];     /* 3 levels of detail: smooth, medium, rough */
-static int    g_hudStart, g_uiStart;
+static int    g_hudStart, g_uiStart, g_nameStart, g_nameN;
 
 static float shade_for_normal(V3 n)
 {
@@ -2500,7 +2510,8 @@ static bool build_geometry(void)
 
 	g_hudStart = g_nVerts;
 	g_uiStart  = g_hudStart + HUD_VERTS;
-	size_t total = (size_t)(g_uiStart + UI_VERTS);
+	g_nameStart = g_uiStart + UI_VERTS;
+	size_t total = (size_t)(g_nameStart + NAME_VERTS);
 	g_vbo = (Vertex *)linearAlloc(sizeof(Vertex) * total);
 	if (!g_vbo) return false;
 	memset(g_vbo, 0, sizeof(Vertex) * total);
@@ -3663,8 +3674,24 @@ static int rip_kind(int pl, int pr, int *armMask)      /* armMask: bit 0 = their
 	return *armMask ? RIP_ARMS : RIP_HALVES;
 }
 
+/* WHAT you tear off is chosen on the bottom screen (the strip of buttons while you are the monster), not by where you hold.
+ * The choice decides which PART each of your hands "holds", and the rest of the ripping code works from that. */
+enum { RS_LARM, RS_RARM, RS_BOTH, RS_HEAD, RS_HALF, RS_N };
+static int g_ripSel = RS_HALF;
+static const char *k_ripNames[RS_N] = { "THEIR LEFT ARM", "THEIR RIGHT ARM", "BOTH THEIR ARMS", "THE HEAD (KILLS)", "RIP IN HALF (KILLS)" };
+static int rip_sel_part(int h)
+{
+	switch (g_ripSel) {
+	case RS_LARM: return h == 0 ? PART_ARML : PART_BODY;
+	case RS_RARM: return h == 0 ? PART_ARMR : PART_BODY;
+	case RS_BOTH: return h == 0 ? PART_ARML : PART_ARMR;
+	case RS_HEAD: return h == 0 ? PART_HEAD : PART_BODY;
+	default:      return PART_BODY;
+	}
+}
+
 /* which part of victim v is the monster's hand h nearest to? (arms that are already gone can not be picked) */
-static int pick_part(const Actor *m, int h, const Actor *v)
+__attribute__((unused)) static int pick_part(const Actor *m, int h, const Actor *v)
 {
 	V3 p = m->hand[h].H;
 	V3 fw = yaw_rot(v3(0, 0, 1), v->yaw);
@@ -4020,6 +4047,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	a->yaw = wrap_pi(a->yaw + dyaw);
 	a->pitch = clampf(a->pitch + dpitch, -1.50f, 1.50f);
 	GameInput gin = *in0;                         /* a walking player = a body that walks exactly like the bots */
+	if (gin.walker && a->armOff[0] && a->armOff[1]) { gin.wx = 0.0f; gin.wz = 0.0f; }   /* no arms at all: no walking, only jumping */
 	if (gin.walker) {
 		float wspd = a->monster ? WALK_MONSTER_SPEED : WALK_RUN_SPEED;   /* the SAME for every walking style */
 		V3 w = yaw_rot(v3(gin.wx, 0.0f, gin.wz), a->yaw);
@@ -4111,7 +4139,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 				if (vv->holder != e) { vv->fly = 0.0f; vv->heldFor = 0.0f; vv->throwVel = v3(0, 0, 0); }   /* a new catch (a 2nd hand on the same runner keeps its hold) */
 				hd->held = best;
 				vv->holder = e;
-				if (e == 0) hd->part = pick_part(a, h, vv);                   /* where your hand is decides what you hold */
+				if (e == 0) hd->part = rip_sel_part(h);                       /* what you picked on the bottom screen decides what tears */
 				else {                                                         /* a bot decides what it wants to tear off when it makes the catch */
 					if (a->hand[1 - h].held != best) bot_plan(a, vv);
 					hd->part = bot_part(a, h, vv);
@@ -4129,6 +4157,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 		int vi = hd->held;
 		if (vi < 0) continue;
 		Actor *v = &g_act[vi];
+		if (e == 0) hd->part = rip_sel_part(h);                       /* you can change the choice while you hold them */
 		bool both = (a->hand[1 - h].held == vi);
 		if (both && h == 1) continue;                       /* handled once, by hand 0 */
 		V3 target = both ? v3mul(v3add(a->hand[0].H, a->hand[1].H), 0.5f) : hd->H;
@@ -4161,8 +4190,10 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 			if (prog >= 1.0f) {
 				V3 away = v3norm(v3sub(v->pos, a->pos));
 				int ak, kind = rip_kind(a->hand[0].part, a->hand[1].part, &ak);
-				if (kind == RIP_ARMS && (ak & ~((v->armOff[0] ? 1 : 0) | (v->armOff[1] ? 2 : 0))) == 0) kind = RIP_HALVES;   /* those arms are gone already */
-				if (kind == RIP_ARMS) {                                  /* an arm (or two) comes off, the person lives on */
+				if (kind == RIP_ARMS && (ak & ~((v->armOff[0] ? 1 : 0) | (v->armOff[1] ? 2 : 0))) == 0) kind = (e == 0) ? -1 : RIP_HALVES;   /* those arms are gone already: for you nothing tears (pick another rip) */
+				if (kind < 0) {
+					/* you chose an arm they no longer have: nothing happens, they are NOT killed */
+				} else if (kind == RIP_ARMS) {                           /* an arm (or two) comes off, the person lives on */
 					rip_arms(vi, e, ak, away);
 					if (g_online && e == 0) net_send_arm_rip(vi, ak);
 					a->stun = 0.5f;
@@ -4191,7 +4222,7 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 	/* X = JUMP: only from a floor-like surface, never while held, thrown or stunned */
 	if (in->jump && a->ground && a->holder < 0 && a->fly <= 0.0f && a->stun <= 0.0f && a->jumpT <= 0.0f) {
 		a->vel.y = JUMP_SPEED;
-		if (a->armOff[0] && a->armOff[1] && !in->kin) {            /* no arms at all: all you can do is hop forward like a bean */
+		if (a->armOff[0] && a->armOff[1] && (!in->kin || in->walker)) {            /* no arms at all: all you can do is hop forward like a bean */
 			V3 fw = yaw_rot(v3(0, 0, 1), a->yaw);
 			a->vel.x += fw.x * 3.0f;
 			a->vel.z += fw.z * 3.0f;
@@ -4721,6 +4752,7 @@ typedef struct {
 	int   holdsMe;              /* bit0 / bit1: its left / right hand holds ME    */
 	V3    prevH[2];             /* hand positions last step (for hit sounds) */
 	bool  touch[2], hInit;
+	char  name[16];             /* the name that player chose (empty = not received yet) */
 } NetRemote;
 
 static NetRemote g_nr[NUM_ACTORS];          /* index = local actor slot (0 = you, unused) */
@@ -4730,7 +4762,7 @@ static struct {
 	int   round;
 	float holdGrace;            /* ignore "you are held" for a moment after a throw */
 	float armIgnore;            /* ignore "arm ripped off" news in other players' poses for a moment after a round starts */
-	float sendT, pingT;
+	float sendT, pingT, nameT;
 	int   ping;                 /* ms                                             */
 	u64   pingSentAt;
 	u16   pingSeq;
@@ -4971,6 +5003,38 @@ static void net_follow_holder(void)
 	me->pos = v3add(me->pos, v3mul(v3sub(target, me->pos), 0.5f));
 	resolve_sphere(&me->pos, BODY_R, NULL);
 	me->vel = v3(0, 0, 0);
+}
+
+/* A name travels as a special 'V' (voice) message: the server hands every 'V' message to the other players as it is, so it
+ * needs no change.  Layout: 'V' 0 0 0 0xFF name...  (a real voice packet never has 0xFF in the step-index byte). */
+static void name_clean(char *dst, size_t cap, const char *src, int n)
+{
+	int o = 0;
+	for (int i = 0; i < n && src[i] && o < 12 && o < (int)cap - 1; i++) {
+		char c = src[i];
+		if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+		if (c == ' ') { if (o > 0 && dst[o - 1] != ' ') dst[o++] = c; }
+		else if (strchr(k_fontChars, c)) dst[o++] = c;
+	}
+	while (o > 0 && dst[o - 1] == ' ') o--;
+	dst[o] = 0;
+}
+
+static void net_send_name(void)
+{
+	if (!g_playerName[0]) return;
+	u8 m[5 + 16];
+	m[0] = 'V'; m[1] = 0; m[2] = 0; m[3] = 0; m[4] = 0xFF;
+	int n = (int)strlen(g_playerName);
+	if (n > 12) n = 12;
+	memcpy(m + 5, g_playerName, (size_t)n);
+	nt_send_event(m, 5 + n);
+}
+
+static void net_name_recv(int id, const u8 *d, int n)
+{
+	int vs = net_slot_of(id);
+	if (vs > 0) name_clean(g_nr[vs].name, sizeof(g_nr[vs].name), (const char *)d, n);
 }
 
 static void net_send_rip(int slot)
@@ -5491,6 +5555,7 @@ static void net_handle(const u8 *m, int len)
 		}
 		break;
 	case 'V':                                          /* voice from another player: id seq predictor index data... */
+		if (len >= 7 && m[5] == 0xFF) { net_name_recv(m[1], m + 6, len - 6); break; }      /* ... or a player's name */
 		if (len >= 7 && g_vc.on) {
 			int vs = net_slot_of(m[1]);
 			if (vs > 0) voice_receive(vs, m + 2, len - 2);
@@ -5522,6 +5587,8 @@ static void net_frame(float dt)
 	voice_frame();
 	if (g_net.holdGrace > 0.0f) g_net.holdGrace -= dt;
 	if (g_net.armIgnore > 0.0f) g_net.armIgnore -= dt;
+	g_net.nameT -= dt;
+	if (g_net.nameT <= 0.0f) { g_net.nameT = 2.5f; net_send_name(); }       /* new players learn your name within a few seconds */
 	g_net.sendT -= dt;
 	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); net_send_balls(); }
 	if (g_zone == 1 && g_act[0].alive) {                         /* the portal to the monster game */
@@ -6036,21 +6103,27 @@ static void hud_build(void)
 				vb_text_c(b, 200, 178, 2, both ? "HOLD L TO PULL APART + RIP" : "PRESS A + B TO HOLD BOTH", C_CREAM, true);
 				vb_text_c(b, 200, 198, 1, "OR TURN FAST AND LET GO TO THROW", C_YELLOW, true);
 			} else {
-				vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH A + B TO RIP", C_CREAM, true);
+				vb_text_c(b, 200, 178, 2, both ? "PULL YOUR ARMS APART TO RIP" : "GRAB WITH BOTH HANDS TO RIP", C_CREAM, true);
 				vb_text_c(b, 200, 198, 1, "OR SWING AND LET GO TO THROW", C_YELLOW, true);
 			}
 			{                                                           /* what pulling apart will do, from where you hold */
 				int ak, kind = rip_kind(me->hand[0].held == vi ? me->hand[0].part : PART_BODY, me->hand[1].held == vi ? me->hand[1].part : PART_BODY, &ak);
 				const char *lab = !both ? "HOLD WITH BOTH HANDS TO TEAR"
-				                : (kind == RIP_HEAD ? "TEARING: THE HEAD COMES OFF"
+				                : ((kind == RIP_ARMS && !(ak & ~((g_act[vi].armOff[0] ? 1 : 0) | (g_act[vi].armOff[1] ? 2 : 0)))) ? "NO ARM THERE - PICK ANOTHER RIP BELOW"
+				                : (kind == RIP_HEAD ? "TEARING: THE HEAD COMES OFF (KILLS)"
 				                : (kind == RIP_ARMS ? (ak == 3 ? "TEARING: BOTH ARMS COME OFF" : (ak == 1 ? "TEARING: THEIR LEFT ARM COMES OFF" : "TEARING: THEIR RIGHT ARM COMES OFF"))
-				                : "TEARING: THEY RIP IN HALF"));
+				                : "TEARING: THEY RIP IN HALF (KILLS)")));
 				vb_text_c(b, 200, 166, 1, lab, C_GREEN, true);
 			}
 			vb_bar(b, 100, 216, 200, 9, g_act[vi].tear, C_RED);
 		}
 	}
 
+	if (!dead && me->monster && me->hand[0].held < 0 && me->hand[1].held < 0 && !(g_partHeld[0] || g_partHeld[1]) && g_phase != PH_END) {
+		char rb[48];
+		snprintf(rb, sizeof(rb), "RIP: %s  (CHANGE ON THE BOTTOM SCREEN)", k_ripNames[g_ripSel]);
+		vb_text_c(b, 200, 214, 1, rb, C_GREY, true);
+	}
 	if (!dead && me->monster && (g_partHeld[0] || g_partHeld[1]))
 		vb_text_c(b, 200, 150, 1, "HOLDING A BODY PART - LET GO WHILE SWINGING TO THROW IT", C_YELLOW, true);
 
@@ -6184,6 +6257,16 @@ static void ui_tap(int px, int py)
 	}
 }
 
+#define RIP_STRIP_Y 217
+#define RIP_STRIP_H 22
+static bool ripstrip_on(void) { return !g_hideUI && g_scene == SC_GAME && g_act[0].alive && g_act[0].monster; }
+static int  ripstrip_hit(int px, int py)           /* which RIP button is at this touch (-1 = none) */
+{
+	if (!ripstrip_on() || py < RIP_STRIP_Y || py >= RIP_STRIP_Y + RIP_STRIP_H || px < 6) return -1;
+	int i = (px - 6) / 62;
+	return (i >= 0 && i < RS_N) ? i : -1;
+}
+
 static bool in_mic_button(int px, int py)          /* MIC / MUTE in the top bar (online only) */
 {
 	return g_online && px >= 160 && px < 212 && py < 26;
@@ -6302,7 +6385,7 @@ static void ui_build(void)
 			static const char *k_helpNew[] = {
 				"GYRO + D-PAD ........ LOOK",
 				"L/ZL  R/ZR .......... HAND UP/DOWN",
-				"A: RIGHT HAND GRAB   B: LEFT HAND GRAB",
+				"L+ZL = LEFT GRAB   R+ZR = RIGHT GRAB",
 				"PRESS ONCE TO GRAB, AGAIN TO LET GO",
 				"START PAUSE MENU   X: JUMP   Y: ARM MODE",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
@@ -6316,7 +6399,7 @@ static void ui_build(void)
 				"OLD 3DS MODE (AUTO-RESET ALWAYS ON)",
 				"GYRO + D-PAD ........ LOOK",
 				"L  R ................ THAT HAND DOWN",
-				"A: RIGHT HAND GRAB   B: LEFT HAND GRAB",
+				"PRESS L / R NEAR SOMETHING = GRAB IT",
 				"PRESS ONCE TO GRAB, AGAIN TO LET GO",
 				"START PAUSE MENU   X: JUMP   MENU: SETTINGS",
 				"SELECT RECENTER (HOLD 1.5S = GYRO SETUP)",
@@ -6365,7 +6448,18 @@ static void ui_build(void)
 	}
 
 	/* footer */
-	vb_text(b, 6, 224, 1, walk_style() ? "A/B: GRAB  X: JUMP  SELECT: RECENTER" : (g_o3ds ? "OLD 3DS  A/B: GRAB  X: JUMP  SELECT: RECENTER" : "A/B: GRAB  X: JUMP  Y: ARM MODE  SELECT: RECENTER"), C_GREY);
+	if (ripstrip_on()) {                                      /* the monster picks what to rip off */
+		static const char *k_rs[RS_N] = { "L ARM", "R ARM", "BOTH ARMS", "HEAD", "IN HALF" };
+		for (int i = 0; i < RS_N; i++) {
+			float x = 6.0f + (float)(i * 62);
+			bool sel = (i == g_ripSel);
+			vb_rect(b, x, RIP_STRIP_Y, 60, RIP_STRIP_H, sel ? C_YELLOW : C_PANEL2);
+			vb_text_c(b, x + 30.0f, RIP_STRIP_Y + 7, 1, k_rs[i], sel ? (Col){ 0.05f, 0.04f, 0.02f, 1.0f } : C_CREAM, false);
+		}
+		vb_flush(b, g_uiStart);
+		return;
+	}
+	vb_text(b, 6, 224, 1, walk_style() ? "A/B: GRAB  X: JUMP  SELECT: RECENTER" : (g_o3ds ? "OLD 3DS  L/R: HAND DOWN + GRAB  X: JUMP" : "L+ZL / R+ZR = GRAB  X: JUMP  Y: ARM MODE"), C_GREY);
 	vb_text(b, 6, 232, 1, g_calMsg[0] ? g_calMsg : g_saveStatus, g_calMsg[0] ? C_YELLOW : C_GREY);
 	vb_flush(b, g_uiStart);
 }
@@ -6431,6 +6525,47 @@ static void server_edit(void)
 	}
 }
 
+#ifndef NAME_PATH
+#define NAME_PATH "sdmc:/gt3ds_name.txt"
+#endif
+
+static void name_load(void)
+{
+	FILE *f = fopen(NAME_PATH, "rb");
+	if (!f) return;
+	char buf[40];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	name_clean(g_playerName, sizeof(g_playerName), buf, (int)n);
+}
+
+static void name_save(void)
+{
+	FILE *f = fopen(NAME_PATH, "wb");
+	if (!f) return;
+	fputs(g_playerName, f);
+	fclose(f);
+}
+
+/* the 3DS on-screen keyboard: type the name that floats above your head */
+static void name_edit(void)
+{
+	static SwkbdState kb;
+	char buf[40];
+	snprintf(buf, sizeof(buf), "%s", g_playerName);
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, 12);
+	swkbdSetHintText(&kb, "your name");
+	swkbdSetInitialText(&kb, buf);
+	swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
+	SwkbdButton b = swkbdInputText(&kb, buf, sizeof(buf));
+	if (b != SWKBD_BUTTON_NONE && b != SWKBD_BUTTON_LEFT) {
+		name_clean(g_playerName, sizeof(g_playerName), buf, (int)strlen(buf));
+		name_save();
+		g_net.nameT = 0.0f;                                   /* tell everybody right away */
+	}
+}
+
 static bool hit(int px, int py, int x, int y, int w, int h) { return px >= x && px < x + w && py >= y && py < y + h; }
 
 static void menu_begin_online(void)
@@ -6492,12 +6627,14 @@ static void menu_frame(u32 down)
 		if (down & KEY_DDOWN) g_menuSel = 1;
 		if (down & KEY_A) { if (g_menuSel == 0) goOnline = true; else goOffline = true; }
 		if (down & KEY_Y) server_edit();
+		if (down & KEY_B) name_edit();
 		if (down & KEY_X) g_infoOpen = true;
 		if (tap) {
-			if (hit(px, py, 20, 44, 280, 52)) goOnline = true;
-			else if (hit(px, py, 20, 104, 280, 52)) goOffline = true;
-			else if (hit(px, py, 20, 166, 135, 26)) server_edit();
-			else if (hit(px, py, 165, 166, 135, 26)) g_infoOpen = true;
+			if (hit(px, py, 20, 42, 280, 44)) goOnline = true;
+			else if (hit(px, py, 20, 92, 280, 44)) goOffline = true;
+			else if (hit(px, py, 20, 144, 135, 26)) server_edit();
+			else if (hit(px, py, 165, 144, 135, 26)) g_infoOpen = true;
+			else if (hit(px, py, 20, 176, 280, 26)) name_edit();
 		}
 		if (goOffline) {
 			g_online = false;
@@ -6575,14 +6712,16 @@ static void menu_ui_build(void)
 	vb_text(b, 8, 10, 2, g_scene == SC_MENU ? "PLAY" : "ONLINE", C_YELLOW);
 	char buf[128];
 	if (g_scene == SC_MENU) {
-		menu_btn(b, 20, 44, 280, 52, "ONLINE", 3, g_menuSel == 0);
-		menu_btn(b, 20, 104, 280, 52, "OFFLINE", 3, g_menuSel == 1);
-		menu_btn(b, 20, 166, 135, 26, "SET SERVER NAME", 1, false);
-		menu_btn(b, 165, 166, 135, 26, "NET INFO", 1, false);
+		menu_btn(b, 20, 42, 280, 44, "ONLINE", 3, g_menuSel == 0);
+		menu_btn(b, 20, 92, 280, 44, "OFFLINE", 3, g_menuSel == 1);
+		menu_btn(b, 20, 144, 135, 26, "SET SERVER NAME", 1, false);
+		menu_btn(b, 165, 144, 135, 26, "NET INFO", 1, false);
+		snprintf(buf, sizeof(buf), "YOUR NAME: %s", g_playerName[0] ? g_playerName : "(TAP TO SET)");
+		menu_btn(b, 20, 176, 280, 26, buf, 1, false);
 		snprintf(buf, sizeof(buf), "SERVER: %s", g_serverHost[0] ? g_serverHost : "(NOT SET YET)");
-		vb_text(b, 8, 200, 1, buf, g_serverHost[0] ? C_CREAM : C_YELLOW);
-		if (g_menuNote[0]) vb_text(b, 8, 212, 1, g_menuNote, C_YELLOW);
-		vb_text(b, 8, 232, 1, "Y: SET SERVER  X: NET INFO  START: EXIT", C_GREY);
+		vb_text(b, 8, 208, 1, buf, g_serverHost[0] ? C_CREAM : C_YELLOW);
+		if (g_menuNote[0]) vb_text(b, 8, 220, 1, g_menuNote, C_YELLOW);
+		vb_text(b, 8, 232, 1, "Y: SERVER  B: NAME  X: NET INFO  START: EXIT", C_GREY);
 	} else {
 		char st[80];
 		int s = nt_get_status(st, sizeof(st));
@@ -6693,10 +6832,10 @@ static void info_ui_build(void)              /* bottom screen: how to read the c
 	vb_flush(b, g_uiStart);
 }
 
-enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN };
+enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN, PA_NAME };
 #define PAUSE_Y0    42
-#define PAUSE_STEP  38
-#define PAUSE_H     32
+#define PAUSE_STEP  32
+#define PAUSE_H     28
 
 static int pause_items(int *ids)             /* which rows the pause menu has (NET INFO only makes sense online) */
 {
@@ -6705,6 +6844,7 @@ static int pause_items(int *ids)             /* which rows the pause menu has (N
 	if (!g_online) ids[n++] = PA_RESPAWN;
 	if (g_online) ids[n++] = PA_MIC;
 	if (g_online) ids[n++] = PA_INFO;
+	if (g_online) ids[n++] = PA_NAME;
 	ids[n++] = PA_MENU;
 	ids[n++] = PA_QUIT;
 	return n;
@@ -6717,7 +6857,7 @@ static void pause_frame(u32 down)
 	tp.px = 0; tp.py = 0;
 	bool tap = (down & KEY_TOUCH) != 0;
 	if (tap) hidTouchRead(&tp);
-	int ids[5];
+	int ids[6];
 	int n = pause_items(ids);
 	int pick = -1;
 	if (g_pauseSel >= n) g_pauseSel = 0;
@@ -6734,6 +6874,7 @@ static void pause_frame(u32 down)
 	case PA_RESPAWN: g_paused = false; g_touchOwner = 0; reset_player(); break;
 	case PA_MIC:    voice_toggle_mute(); break;
 	case PA_INFO:   g_infoOpen = true; break;
+	case PA_NAME:   name_edit(); break;
 	case PA_MENU:   return_to_menu(g_online ? "YOU LEFT THE ONLINE GAME" : NULL); break;
 	default:        g_quit = true; break;
 	}
@@ -6747,10 +6888,10 @@ static void pause_ui_build(void)
 	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
 	vb_text(b, 8, 10, 2, "PAUSED", C_YELLOW);
 	vb_text(b, 120, 14, 1, g_online ? "ONLINE: THE GAME KEEPS RUNNING" : "OFFLINE: THE GAME IS STOPPED", C_CREAM);
-	int ids[5];
+	int ids[6];
 	int n = pause_items(ids);
 	for (int i = 0; i < n; i++) {
-		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME")));
+		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_NAME ? "SET NAME" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"))));
 		menu_btn(b, 20, (float)(PAUSE_Y0 + i * PAUSE_STEP), 280, (float)PAUSE_H, lab, 2, i == g_pauseSel);
 	}
 	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B / START: RESUME", C_GREY);
@@ -6882,6 +7023,33 @@ static void read_cstick(circlePosition *cs)
 #endif
 }
 
+/* is anything grabbable within reach of hand h?  (a surface it touches, a football, a loose body part, or - as the monster - a runner) */
+static bool grabbable_near(int h)
+{
+	const Actor *me = &g_act[0];
+	if (!me->alive || me->armOff[h]) return false;
+	const Hand *hd = &me->hand[h];
+	if (hd->contact || hd->grabbed) return true;
+	if (ball_near_hand(hd->H) || part_near_hand(hd->H)) return true;
+	if (me->monster && g_phase == PH_RUNNING) {
+		for (int i = 1; i < NUM_ACTORS; i++) {
+			const Actor *v = &g_act[i];
+			if (!v->alive || v->monster || (v->holder >= 0 && v->holder != 0)) continue;
+			if (v3len(v3sub(v->pos, hd->H)) < MONSTER_GRAB_R && los(hd->H, v->pos)) return true;
+		}
+	}
+	return false;
+}
+
+/* ---- trigger grab ----
+ * The two shoulder triggers of one side move that hand up (L / R) and down (ZL / ZR).  Pressing BOTH at the same moment
+ * (or within a few frames of each other) does not move the arm: it TOGGLES grab for that hand.  So that the arm does not
+ * twitch while the game waits to see if the second trigger follows, a single trigger only starts moving the hand once it
+ * has been held for TRIG_CHORD_FRAMES frames.  Old 3DS (only L and R): each trigger lowers its hand and toggles grab if something is in reach. */
+#define TRIG_CHORD_FRAMES 5
+static int  g_trigAge[4];                       /* frames each trigger has been held: L, ZL, R, ZR */
+static bool g_trigChord[2];                     /* a "both triggers" press is in progress (arm stays still until both are let go) */
+
 /* Turns hardware state into a GameInput + this frame's D-Pad yaw change */
 static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down, u32 held)
 {
@@ -6937,20 +7105,50 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	if (held & KEY_DDOWN) *dpadPitch -= DPAD_PITCH_DPS * DEG2RAD * DT;
 	}
 
-	/* triggers: raise / lower the hands */
-	if (g_o3ds) {                               /* old 3DS: the only triggers (L, R) lower that hand */
-		in->ydir[0] = (held & KEY_L) ? -1 : 0;
-		in->ydir[1] = (held & KEY_R) ? -1 : 0;
-	} else {
-		in->ydir[0] = ((held & KEY_L) ? 1 : 0) + ((held & KEY_ZL) ? -1 : 0);
-		in->ydir[1] = ((held & KEY_R) ? 1 : 0) + ((held & KEY_ZR) ? -1 : 0);
-	}
-	/* GRAB = a toggle per hand, the same on a New and an Old 3DS: A = right hand, B = left hand.
-	 * Press once to grab (a surface, a football, a runner), press again to let go. */
-	if (!g_act[0].alive) grab_clear();
-	else {
-		if (down & KEY_B) g_grabTog[0] = !g_grabTog[0];
-		if (down & KEY_A) g_grabTog[1] = !g_grabTog[1];
+	/* triggers.  NEW 3DS: L / R raise, ZL / ZR lower that hand, and BOTH triggers of one side together toggle GRAB for that hand.
+	 * OLD 3DS: L / R hold that hand down, and a press also toggles grab for it, but only when something is in reach (or to let
+	 * go).  A / B do not grab (except in the walking styles, where L / ZL are busy pulling arms apart). */
+	{
+		g_trigAge[0] = (held & KEY_L)  ? g_trigAge[0] + 1 : 0;
+		g_trigAge[1] = (held & KEY_ZL) ? g_trigAge[1] + 1 : 0;
+		g_trigAge[2] = (held & KEY_R)  ? g_trigAge[2] + 1 : 0;
+		g_trigAge[3] = (held & KEY_ZR) ? g_trigAge[3] + 1 : 0;
+		bool toggle[2] = { false, false };
+		if (walk_style()) {
+			g_trigChord[0] = g_trigChord[1] = false;
+		} else if (g_o3ds) {                        /* old 3DS: a press toggles grab only if something is in reach (or to let go) */
+			g_trigChord[0] = g_trigChord[1] = false;
+			toggle[0] = (down & KEY_L) && (g_grabTog[0] || grabbable_near(0));
+			toggle[1] = (down & KEY_R) && (g_grabTog[1] || grabbable_near(1));
+		} else {
+			for (int h = 0; h < 2; h++) {           /* L + ZL = left hand, R + ZR = right hand */
+				int a = g_trigAge[2 * h], b = g_trigAge[2 * h + 1];
+				if (a > 0 && b > 0) {
+					if (!g_trigChord[h] && abs(a - b) < TRIG_CHORD_FRAMES) { g_trigChord[h] = true; toggle[h] = true; }
+				} else if (a == 0 && b == 0) g_trigChord[h] = false;
+			}
+		}
+		const int W = TRIG_CHORD_FRAMES;
+		if (g_o3ds) {
+			in->ydir[0] = (held & KEY_L) ? -1 : 0;  /* old 3DS: L / R hold that hand down (it springs back to ready when let go) */
+			in->ydir[1] = (held & KEY_R) ? -1 : 0;
+		} else {
+			for (int h = 0; h < 2; h++) {
+				bool up = g_trigAge[2 * h] > W, dn = g_trigAge[2 * h + 1] > W;
+				if (g_trigChord[h]) up = dn = false;
+				in->ydir[h] = (up ? 1 : 0) + (dn ? -1 : 0);
+			}
+		}
+		/* GRAB = a toggle per hand: press once to grab (a surface, a football, a body part, a runner), press again to let go. */
+		if (!g_act[0].alive) grab_clear();
+		else {
+			if (toggle[0]) g_grabTog[0] = !g_grabTog[0];
+			if (toggle[1]) g_grabTog[1] = !g_grabTog[1];
+			if (walk_style()) {                     /* walking styles only: A = right hand, B = left hand */
+				if (down & KEY_B) g_grabTog[0] = !g_grabTog[0];
+				if (down & KEY_A) g_grabTog[1] = !g_grabTog[1];
+			}
+		}
 	}
 	in->grabA = false;
 	in->grabH[0] = g_grabTog[0];
@@ -6971,6 +7169,7 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 		int px = tp.px, py = tp.py;
 		if (in_mic_button(px, py))      { voice_toggle_mute(); g_touchOwner = 2; }
 		else if (in_hide_button(px, py)) { g_hideUI = !g_hideUI; if (g_hideUI) g_menuOpen = false; g_touchOwner = 2; }
+		else if (ripstrip_hit(px, py) >= 0) { g_ripSel = ripstrip_hit(px, py); g_touchOwner = 2; }
 		else if (in_menu_button(px, py)) { g_menuOpen = !g_menuOpen; g_touchOwner = 2; }
 		else if (ui_visible())          { ui_tap(px, py);          g_touchOwner = 2; }
 		else                            { g_touchOwner = 1; }
@@ -7680,6 +7879,54 @@ static void draw_drop(const M4 *vp, const Drop *d)
 	draw_limb(vp, d->p, v3sub(d->p, v3mul(dir, len)), d->size * 1.6f, T_WHITE, red);
 }
 
+/* ---- floating names: every other player's name hangs above their head and always faces you ---- */
+static void name_text3d(VBuf *b, const char *text, V3 c, float h, Col col)
+{
+	int n = (int)strlen(text);
+	float cw = h * 0.75f, total = (float)n * cw;
+	for (int i = 0; i < n; i++) {
+		int cell = font_cell(text[i]);
+		if (cell == 1) continue;
+		if (b->n + 6 > b->cap) return;
+		float u0 = (float)((cell % 8) * 8) / 64.0f, u1 = (float)((cell % 8) * 8 + 6) / 64.0f;
+		float vt = 1.0f - (float)((cell / 8) * 8) / 64.0f, vb = 1.0f - (float)((cell / 8) * 8 + 8) / 64.0f;
+		V3 l = v3add(c, v3mul(g_camRight, -0.5f * total + (float)i * cw));
+		V3 r = v3add(l, v3mul(g_camRight, cw));
+		V3 up = v3mul(g_camUp, 0.5f * h);
+		Vertex q[4] = {
+			{ l.x + up.x, l.y + up.y, l.z + up.z, u0, vt, col.r, col.g, col.b, col.a }, { r.x + up.x, r.y + up.y, r.z + up.z, u1, vt, col.r, col.g, col.b, col.a },
+			{ r.x - up.x, r.y - up.y, r.z - up.z, u1, vb, col.r, col.g, col.b, col.a }, { l.x - up.x, l.y - up.y, l.z - up.z, u0, vb, col.r, col.g, col.b, col.a }
+		};
+		static const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+		for (int k = 0; k < 6; k++) b->v[b->n++] = q[idx[k]];
+	}
+}
+
+/* once per frame (after the GPU finished the last one): write the names into their part of the vertex buffer */
+static void names_build(void)
+{
+	VBuf nb;
+	vb_init(&nb, g_nameStart, NAME_VERTS);
+	if (g_scene == SC_GAME && g_online) {
+		for (int e = 1; e < NUM_ACTORS; e++) {
+			const Actor *a = &g_act[e];
+			if (!a->alive || !g_nr[e].used) continue;
+			V3 top = v3add(a->pos, v3(0.0f, a->monster ? 0.95f : 0.80f, 0.0f));
+			float d = v3len(v3sub(top, g_camEye));
+			if (d > 30.0f || !in_view(top, 1.0f)) continue;
+			char nm[24];
+			if (g_nr[e].name[0]) snprintf(nm, sizeof(nm), "%s", g_nr[e].name);
+			else snprintf(nm, sizeof(nm), "PLAYER %d", g_nr[e].id + 1);
+			float h = clampf(0.04f * d, 0.16f, 0.75f);
+			V3 sh = v3add(v3mul(g_camRight, h * 0.07f), v3mul(g_camUp, -h * 0.07f));
+			name_text3d(&nb, nm, v3add(top, sh), h, (Col){ 0.0f, 0.0f, 0.0f, 0.85f });          /* dark outline behind */
+			name_text3d(&nb, nm, top, h, a->monster ? C_RED : C_WHITE);
+		}
+	}
+	g_nameN = nb.n;
+	vb_flush(&nb, g_nameStart);
+}
+
 /* the start menu looks around the ground floor */
 static void menu_camera(void)
 {
@@ -7772,6 +8019,8 @@ static void render_scene(void)
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 	for (int i = 0; i < NUM_ACTORS; i++)
 		if (i == 0 || (v3len(v3sub(g_act[i].pos, g_camEye)) < 32.0f && in_view(g_act[i].pos, 1.7f))) draw_actor_overlay(&vp, i);
+
+	draw_range(&vp, T_FONT, g_nameStart, g_nameN, k_white);                             /* floating player names */
 
 	/* screen-edge vignettes (no depth test) */
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -7887,6 +8136,7 @@ int main(int argc, char **argv)
 		srand((unsigned)osGetTime());
 		sfx_init();                                /* build the sound effects */
 		server_load();                             /* remembered server name (online) */
+		name_load();                               /* remembered player name */
 		net_reset();
 		g_scene = SC_MENU;                         /* the ONLINE / OFFLINE menu is only the fallback */
 		if (g_serverHost[0]) menu_begin_online();   /* straight into the online hangout */
@@ -7982,6 +8232,7 @@ int main(int argc, char **argv)
 		if (g_infoOpen)              { info_hud_build(); info_ui_build(); }      /* NETWORK INFO, on top of everything */
 		else if (g_scene == SC_GAME) { hud_build(); if (g_paused) pause_ui_build(); else if (g_shopOpen) shop_ui_build(); else ui_build(); }   /* dynamic text, written after the GPU finished the last frame */
 		else                         { menu_hud_build(); menu_ui_build(); }
+		names_build();
 		render_eye(topL, -iod);
 		if (iod > 0.0f) render_eye(topR, iod);
 		render_bottom(bot);
