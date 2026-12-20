@@ -157,6 +157,8 @@ extern const u32 vshader_shbin_size;
 
 #define TEXT_FLIP_V 0
 
+#define UPDATE_TMP_PATH   "sdmc:/gt3ds_update.cia"      /* the in-game updater downloads the .cia here, installs it, then deletes it */
+
 /* ---- ONLINE PLAY ------------------------------------------------------------------------
  * Put the name of your Cloudflare server here (no https://), for example
  *     #define DEFAULT_SERVER_HOST "gilla3ds-server.yourname.workers.dev"
@@ -1306,6 +1308,399 @@ static void nt_shutdown(void)                  /* at exit */
 	}
 }
 
+
+/* ---------------------------------------------------------------------------
+ *  IN-GAME UPDATER.  Main menu > UPDATE GAME (or SELECT).  It downloads the .cia from your GitHub release
+ *  (https://github.com/deustch1/gilla3ds/releases/download/release/gilla3ds.cia, fetched through your Cloudflare server)
+ *  to the SD card and installs it with the 3DS's own installer.  That is all it does.
+ *  (Installing needs the installer service: it works when the game is started from the Homebrew Launcher.)
+ * ------------------------------------------------------------------------- */
+enum { UP_IDLE, UP_DOWNLOADING, UP_DONE, UP_ERROR };
+static struct {
+	volatile int state;
+	volatile int threads;
+	volatile int got, total;
+	char      msg[80];
+	char      host[96];
+	LightLock lock;
+	bool      lockInit;
+} g_up;
+static bool g_upOpen = false;
+
+static void up_say(int state, const char *fmt, ...)
+{
+	va_list ap;
+	if (!g_up.lockInit) { LightLock_Init(&g_up.lock); g_up.lockInit = true; }
+	LightLock_Lock(&g_up.lock);
+	va_start(ap, fmt);
+	vsnprintf(g_up.msg, sizeof(g_up.msg), fmt, ap);
+	va_end(ap);
+	g_up.state = state;
+	LightLock_Unlock(&g_up.lock);
+}
+
+static void up_get_msg(char *dst, size_t n)
+{
+	if (!g_up.lockInit) { dst[0] = 0; return; }
+	LightLock_Lock(&g_up.lock);
+	snprintf(dst, n, "%s", g_up.msg);
+	LightLock_Unlock(&g_up.lock);
+}
+
+#ifdef HAVE_MBEDTLS
+typedef struct { int fd; mbedtls_ssl_context ssl; mbedtls_ssl_config conf; mbedtls_ctr_drbg_context drbg; NtIo io; } UpTls;
+
+static void up_tls_close(UpTls *t)
+{
+	mbedtls_ssl_free(&t->ssl);
+	mbedtls_ssl_config_free(&t->conf);
+	mbedtls_ctr_drbg_free(&t->drbg);
+	if (t->fd >= 0) close(t->fd);
+	t->fd = -1;
+}
+
+/* open a secure link to the server with one of the four TLS ways (the same ones the game uses) */
+static bool up_tls_open(UpTls *t, const char *host, int method, char *why, size_t whyN)
+{
+	struct addrinfo hints, *res = NULL;
+	int ret;
+	u64 t0;
+	memset(t, 0, sizeof(*t));
+	t->fd = -1;
+	t->io.fd = -1;
+	mbedtls_ssl_init(&t->ssl);
+	mbedtls_ssl_config_init(&t->conf);
+	mbedtls_ctr_drbg_init(&t->drbg);
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	ret = getaddrinfo(host, "443", &hints, &res);
+	if (ret != 0 || !res) { snprintf(why, whyN, "SERVER NAME NOT FOUND (%d)", ret); goto fail; }
+	t->fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+	if (t->fd < 0) { snprintf(why, whyN, "COULD NOT OPEN A SOCKET (%d)", errno); goto fail; }
+	if (connect(t->fd, res->ai_addr, res->ai_addrlen) < 0) { snprintf(why, whyN, "COULD NOT REACH THE SERVER (%d)", errno); goto fail; }
+	freeaddrinfo(res);
+	res = NULL;
+	t->io.fd = t->fd;
+#if MBEDTLS_VERSION_MAJOR >= 3 && defined(MBEDTLS_PSA_CRYPTO_C)
+	psa_crypto_init();
+#endif
+	ret = mbedtls_ctr_drbg_seed(&t->drbg, nt_entropy, NULL, (const unsigned char *)"gt3ds", 5);
+	if (ret) { snprintf(why, whyN, "TLS: RANDOM SETUP FAILED (-0X%04X)", (unsigned)-ret); goto fail; }
+	ret = mbedtls_ssl_config_defaults(&t->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+	if (ret) { snprintf(why, whyN, "TLS: CONFIG FAILED (-0X%04X)", (unsigned)-ret); goto fail; }
+	mbedtls_ssl_conf_authmode(&t->conf, MBEDTLS_SSL_VERIFY_NONE);
+	mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, &t->drbg);
+	{
+		static const int suitesGcm[] = { MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, 0 };
+		static const int suitesCbc[] = { MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, 0 };
+		static const mbedtls_ecp_group_id curves[] = { MBEDTLS_ECP_DP_SECP256R1, MBEDTLS_ECP_DP_NONE };
+		if (method == NM_TLS_GCM) {
+			mbedtls_ssl_conf_ciphersuites(&t->conf, suitesGcm);
+			mbedtls_ssl_conf_curves(&t->conf, curves);
+		} else if (method == NM_TLS_CBC || method == NM_TLS_OLD) {
+			mbedtls_ssl_conf_ciphersuites(&t->conf, suitesCbc);
+			mbedtls_ssl_conf_curves(&t->conf, curves);
+		}
+		if (method == NM_TLS_OLD) {
+#if defined(MBEDTLS_SSL_EXTENDED_MASTER_SECRET)
+			mbedtls_ssl_conf_extended_master_secret(&t->conf, MBEDTLS_SSL_EXTENDED_MS_DISABLED);
+#endif
+#if defined(MBEDTLS_SSL_ENCRYPT_THEN_MAC)
+			mbedtls_ssl_conf_encrypt_then_mac(&t->conf, MBEDTLS_SSL_ETM_DISABLED);
+#endif
+		}
+	}
+#if MBEDTLS_VERSION_MAJOR > 3 || (MBEDTLS_VERSION_MAJOR == 3 && MBEDTLS_VERSION_MINOR >= 2)
+	mbedtls_ssl_conf_max_tls_version(&t->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+#endif
+	ret = mbedtls_ssl_setup(&t->ssl, &t->conf);
+	if (ret) { snprintf(why, whyN, "TLS: SETUP FAILED (-0X%04X)", (unsigned)-ret); goto fail; }
+	mbedtls_ssl_set_hostname(&t->ssl, host);
+	mbedtls_ssl_set_bio(&t->ssl, &t->io, nt_bio_send, nt_bio_recv, NULL);
+	t0 = osGetTime();
+	for (;;) {
+		ret = mbedtls_ssl_handshake(&t->ssl);
+		if (ret == 0) break;
+		if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+			snprintf(why, whyN, "TLS HANDSHAKE FAILED (-0X%04X)", (unsigned)-ret);
+			goto fail;
+		}
+		if (osGetTime() - t0 > 12000) { snprintf(why, whyN, "TLS HANDSHAKE TIMED OUT"); goto fail; }
+		nt_wait(t->fd, ret == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN, 50);
+	}
+	return true;
+fail:
+	if (res) freeaddrinfo(res);
+	up_tls_close(t);
+	return false;
+}
+
+static int up_write_all(UpTls *t, const u8 *buf, int len)
+{
+	int off = 0;
+	u64 t0 = osGetTime();
+	while (off < len) {
+		int r = mbedtls_ssl_write(&t->ssl, buf + off, (size_t)(len - off));
+		if (r > 0) { off += r; continue; }
+		if (r == MBEDTLS_ERR_SSL_WANT_WRITE) nt_wait(t->fd, POLLOUT, 20);
+		else if (r == MBEDTLS_ERR_SSL_WANT_READ) nt_wait(t->fd, POLLIN, 20);
+		else return -1;
+		if (osGetTime() - t0 > 10000) return -2;
+	}
+	return 0;
+}
+
+/* where the body of the answer goes: into a file, or into a small text buffer */
+typedef struct {
+	bool  chunked, hasLen, done, ext, gotDigit;
+	long  remain, csize;
+	int   cst;                         /* chunked: 0 size line, 1 data, 2 end of line after the data */
+	FILE *out;
+	char *small;
+	int   smallCap, smallN;
+} UpBody;
+
+static int up_emit(UpBody *b, const u8 *d, int n)
+{
+	if (n <= 0) return 0;
+	if (b->out) {
+		if (fwrite(d, 1, (size_t)n, b->out) != (size_t)n) return -1;
+		g_up.got += n;
+	} else if (b->small) {
+		int room = b->smallCap - 1 - b->smallN;
+		int c = n < room ? n : room;
+		if (c > 0) { memcpy(b->small + b->smallN, d, (size_t)c); b->smallN += c; b->small[b->smallN] = 0; }
+	}
+	return 0;
+}
+
+/* feed received bytes into the body (handles both "Content-Length" and "chunked" answers) */
+static int up_feed(UpBody *b, const u8 *d, int n)
+{
+	int i = 0;
+	while (i < n && !b->done) {
+		if (!b->chunked) {
+			long take = n - i;
+			if (b->hasLen && take > b->remain) take = b->remain;
+			if (up_emit(b, d + i, (int)take) < 0) return -1;
+			i += (int)take;
+			if (b->hasLen) { b->remain -= take; if (b->remain <= 0) b->done = true; }
+		} else if (b->cst == 0) {                        /* the hex size of the next chunk */
+			u8 c = d[i++];
+			if (c == '\n') {
+				if (b->gotDigit) {
+					if (b->csize == 0) b->done = true;
+					else { b->remain = b->csize; b->cst = 1; }
+				}
+				b->csize = 0; b->ext = false; b->gotDigit = false;
+			} else if (c == ';') b->ext = true;
+			else if (!b->ext && isxdigit(c)) {
+				b->csize = b->csize * 16 + (c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+				b->gotDigit = true;
+			}
+		} else if (b->cst == 1) {                        /* chunk data */
+			long take = n - i;
+			if (take > b->remain) take = b->remain;
+			if (up_emit(b, d + i, (int)take) < 0) return -1;
+			i += (int)take;
+			b->remain -= take;
+			if (b->remain <= 0) b->cst = 2;
+		} else {                                         /* the end of line after the data */
+			if (d[i++] == '\n') b->cst = 0;
+		}
+	}
+	return 0;
+}
+
+/* GET https://host/path.  Body goes to `out` (a file) or `small` (text).  Returns 0 and the HTTP status in *status,
+ * or < 0 with `why` filled in. */
+static int up_fetch(const char *host, const char *path, FILE *out, char *small, int smallCap, int *status, char *why, size_t whyN)
+{
+	static const int pref[4] = { NM_TLS_GCM, NM_TLS_CBC, NM_TLS_OLD, NM_TLS_DEFAULT };
+	int order[4], n = 0, rc = 0;
+	UpTls t;
+	bool opened = false, closed = false;
+	u8 hb[2048], body[4096];
+	char lh[2048], req[300];
+	int hn = 0, hend = -1;
+	UpBody b;
+	u64 last;
+
+	if (g_ntBest >= 0 && g_ntBest < 4) order[n++] = g_ntBest;
+	for (int i = 0; i < 4; i++) if (pref[i] != g_ntBest) order[n++] = pref[i];
+	why[0] = 0;
+	for (int i = 0; i < n && !opened; i++) {
+		char w[80];
+		w[0] = 0;
+		opened = up_tls_open(&t, host, order[i], w, sizeof(w));
+		if (!opened) snprintf(why, whyN, "%s", w);
+	}
+	if (!opened) return -1;
+
+	snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: gt3ds\r\n\r\n", path, host);
+	if (up_write_all(&t, (const u8 *)req, (int)strlen(req)) < 0) { snprintf(why, whyN, "COULD NOT SEND TO THE SERVER"); rc = -2; goto done; }
+
+	/* the answer's headers */
+	last = osGetTime();
+	while (hend < 0) {
+		if (hn >= (int)sizeof(hb) - 1) { snprintf(why, whyN, "BAD ANSWER FROM THE SERVER"); rc = -3; goto done; }
+		int r = mbedtls_ssl_read(&t.ssl, hb + hn, sizeof(hb) - 1 - (size_t)hn);
+		if (r > 0) {
+			hn += r;
+			last = osGetTime();
+			for (int i = 0; i + 3 < hn; i++)
+				if (hb[i] == '\r' && hb[i + 1] == '\n' && hb[i + 2] == '\r' && hb[i + 3] == '\n') { hend = i + 4; break; }
+		} else if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+			nt_wait(t.fd, POLLIN, 50);
+		} else { snprintf(why, whyN, "SERVER HUNG UP EARLY"); rc = -4; goto done; }
+		if (osGetTime() - last > 20000) { snprintf(why, whyN, "SERVER DID NOT ANSWER"); rc = -5; goto done; }
+	}
+	hb[hn] = 0;
+	*status = (hn > 12 && memcmp(hb, "HTTP/1.", 7) == 0) ? atoi((const char *)hb + 9) : 0;
+	if (*status != 200) goto done;
+
+	memset(&b, 0, sizeof(b));
+	b.out = out; b.small = small; b.smallCap = smallCap;
+	if (small && smallCap > 0) small[0] = 0;
+	{
+		int hl = hend < (int)sizeof(lh) - 1 ? hend : (int)sizeof(lh) - 1;
+		for (int i = 0; i < hl; i++) lh[i] = (char)tolower(hb[i]);
+		lh[hl] = 0;
+		const char *cl = strstr(lh, "content-length:");
+		const char *te = strstr(lh, "transfer-encoding:");
+		const char *tnl = te ? strchr(te, '\n') : NULL, *tch = te ? strstr(te, "chunked") : NULL;
+		if (tch && (!tnl || tch < tnl)) b.chunked = true;
+		else if (cl) { b.hasLen = true; b.remain = strtol(cl + 15, NULL, 10); g_up.total = (int)b.remain; if (b.remain <= 0) b.done = true; }
+	}
+	if (up_feed(&b, hb + hend, hn - hend) < 0) { snprintf(why, whyN, "SD CARD WRITE FAILED"); rc = -6; goto done; }
+	last = osGetTime();
+	while (!b.done) {
+		int r = mbedtls_ssl_read(&t.ssl, body, sizeof(body));
+		if (r > 0) {
+			if (up_feed(&b, body, r) < 0) { snprintf(why, whyN, "SD CARD WRITE FAILED"); rc = -6; goto done; }
+			last = osGetTime();
+			continue;
+		}
+		if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) nt_wait(t.fd, POLLIN, 50);
+		else { closed = true; break; }
+		if (osGetTime() - last > 20000) { snprintf(why, whyN, "DOWNLOAD STOPPED"); rc = -7; goto done; }
+	}
+	if (!b.done && closed && (b.hasLen || b.chunked)) { snprintf(why, whyN, "DOWNLOAD WAS CUT OFF"); rc = -8; }
+done:
+	up_tls_close(&t);
+	return rc;
+}
+
+/* hand a downloaded .cia to the 3DS installer */
+static int up_install_cia(const char *path, char *why, size_t whyN)
+{
+	Result rc = amInit();
+	if (R_FAILED(rc)) { snprintf(why, whyN, "NO PERMISSION TO INSTALL (%08X)", (unsigned)rc); return -1; }
+	FILE *f = fopen(path, "rb");
+	if (!f) { amExit(); snprintf(why, whyN, "CAN'T READ THE DOWNLOAD"); return -2; }
+	fseek(f, 0, SEEK_END);
+	long size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	u8 *buf = (u8 *)malloc(65536);
+	Handle cia = 0;
+	int ret = 0;
+	if (!buf) { fclose(f); amExit(); snprintf(why, whyN, "OUT OF MEMORY"); return -3; }
+	rc = AM_StartCiaInstall(MEDIATYPE_SD, &cia);
+	if (R_FAILED(rc)) { snprintf(why, whyN, "INSTALLER REFUSED (%08X)", (unsigned)rc); ret = -4; goto out; }
+	g_up.got = 0;
+	g_up.total = (int)size;
+	{
+		u64 off = 0;
+		for (;;) {
+			size_t r = fread(buf, 1, 65536, f);
+			if (r == 0) break;
+			u32 w = 0;
+			rc = FSFILE_Write(cia, &w, off, buf, (u32)r, 0);
+			if (R_FAILED(rc) || w != (u32)r) { snprintf(why, whyN, "INSTALL WRITE FAILED (%08X)", (unsigned)rc); AM_CancelCIAInstall(cia); ret = -5; goto out; }
+			off += r;
+			g_up.got = (int)off;
+		}
+	}
+	rc = AM_FinishCiaInstall(cia);
+	if (R_FAILED(rc)) { snprintf(why, whyN, "INSTALL FAILED (%08X)", (unsigned)rc); ret = -6; }
+out:
+	free(buf);
+	fclose(f);
+	amExit();
+	return ret;
+}
+
+static void up_thread(void *arg)
+{
+	(void)arg;
+	char why[80], host[96];
+	int status = 0, rc;
+	snprintf(host, sizeof(host), "%s", g_up.host);
+	FILE *f = fopen(UPDATE_TMP_PATH, "wb");
+	if (!f) {
+		up_say(UP_ERROR, "CAN'T WRITE TO THE SD CARD");
+	} else {
+		rc = up_fetch(host, "/update/file", f, NULL, 0, &status, why, sizeof(why));
+		fclose(f);
+		if (rc < 0) { remove(UPDATE_TMP_PATH); up_say(UP_ERROR, "%s", why); }
+		else if (status != 200) { remove(UPDATE_TMP_PATH); up_say(UP_ERROR, "SERVER SAID %d WHEN DOWNLOADING", status); }
+		else {
+			u8 magic[4] = { 0, 0, 0, 0 };
+			long sz = 0;
+			FILE *c = fopen(UPDATE_TMP_PATH, "rb");
+			if (c) { if (fread(magic, 1, 4, c) != 4) sz = -1; fseek(c, 0, SEEK_END); if (sz == 0) sz = ftell(c); fclose(c); }
+			if (sz < 50000 || magic[0] != 0x20 || magic[1] != 0x20 || magic[2] != 0 || magic[3] != 0) {
+				remove(UPDATE_TMP_PATH);
+				up_say(UP_ERROR, "THE DOWNLOAD WAS NOT A .CIA FILE");
+			} else {
+				up_say(UP_DOWNLOADING, "INSTALLING...");
+				rc = up_install_cia(UPDATE_TMP_PATH, why, sizeof(why));
+				remove(UPDATE_TMP_PATH);
+				if (rc < 0) up_say(UP_ERROR, "%s", why);
+				else up_say(UP_DONE, "INSTALLED! OPEN IT FROM THE HOME MENU");
+			}
+		}
+	}
+	g_up.threads--;
+}
+#endif /* HAVE_MBEDTLS */
+
+static void up_begin(const char *host)
+{
+#ifndef HAVE_MBEDTLS
+	(void)host;
+	up_say(UP_ERROR, "THIS BUILD HAS NO TLS LIBRARY");
+#else
+	if (g_up.threads > 0) return;
+	if (!host[0]) { up_say(UP_ERROR, "SET THE SERVER NAME FIRST"); return; }
+	if (!g_nt.lockInit) { LightLock_Init(&g_nt.lock); g_nt.lockInit = true; }
+	if (!g_nt.socUp) {
+		g_nt.socBuf = (u32 *)memalign(0x1000, 0x30000);
+		if (!g_nt.socBuf || R_FAILED(socInit(g_nt.socBuf, 0x30000))) {
+			free(g_nt.socBuf);
+			g_nt.socBuf = NULL;
+			up_say(UP_ERROR, "NETWORK SERVICE FAILED TO START");
+			return;
+		}
+		g_nt.socUp = true;
+	}
+	if (!g_nt.psUp && R_SUCCEEDED(psInit())) g_nt.psUp = true;
+	snprintf(g_up.host, sizeof(g_up.host), "%s", host);
+	g_up.got = 0;
+	g_up.total = 0;
+	up_say(UP_DOWNLOADING, "DOWNLOADING...");
+	g_up.threads++;
+	s32 prio = 0x30;
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	prio = (prio > 0x19) ? prio - 1 : prio;
+	Thread th = threadCreate(up_thread, NULL, 192 * 1024, prio, -2, true);
+	if (!th) { g_up.threads--; up_say(UP_ERROR, "COULD NOT START THE UPDATER"); }
+#endif
+}
+
+static void up_open(const char *host) { (void)host; g_upOpen = true; }
+
 static void net_send_rip(int slot);            /* defined with the game sync code below */
 static void net_send_throw(int slot, V3 v);
 static void net_send_arm_rip(int slot, int mask);
@@ -1320,6 +1715,7 @@ enum {
 	T_FACE_M,                    /* the monster's face                     */
 	T_WOOD, T_BRICK, T_COUCH, T_RUG,   /* the hangout */
 	T_BLOOD,                     /* blood splat (red, irregular, see-through edge) */
+	T_VOID, T_FACE_V,            /* the Gilla Pass monster: dark purple fur + glowing purple eyes */
 	NUM_TEX
 };
 
@@ -1581,6 +1977,29 @@ static void gen_face(bool mon)
 	}
 }
 
+static void gen_void(void)           /* 32x32: near-black fur with purple streaks and a few crimson hairs */
+{
+	for (int y = 0; y < 32; y++)
+		for (int x = 0; x < 32; x++) {
+			int d = noise_i(7);
+			int r = 30 + d, g = 20 + d / 2, b = 44 + d;
+			if (((x * 2 + y * 3) % 9) < 2) { r += 62; g += 14; b += 96; }
+			if (((x + y * 5) % 13) == 0)   { r += 90; g -= 8; b -= 10; }
+			if (y < 3) { r -= 14; g -= 10; b -= 14; }
+			g_lin[y * 32 + x] = rgba(r, g, b);
+		}
+}
+
+static void gen_face_void(void)      /* the monster face with glowing purple eyes */
+{
+	gen_face(true);
+	for (int s = 0; s < 2; s++) {
+		float ex = s ? 0.684f : 0.316f, ey = 0.35f;
+		tx_ell(ex, ey, 0.092f, 0.070f, 196, 70, 255, 0.14f);
+		tx_ell(ex, ey + 0.002f, 0.014f, 0.062f, 255, 255, 255, 0.20f);
+	}
+}
+
 /* ---- 5x7 pixel font.  Cell 0 = solid block, cell 1 = blank, then k_fontChars. ---- */
 static const char k_fontChars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?.,:-+/%'()<>=*#[]";
 static const u8 k_font[][7] = {
@@ -1718,6 +2137,8 @@ static bool build_textures(void)
 	gen_couch();      ok &= upload_texture(T_COUCH, 64, 64, false);
 	gen_rug();        ok &= upload_texture(T_RUG, 64, 64, false);
 	gen_blood();      ok &= upload_texture(T_BLOOD, 32, 32, true);
+	gen_void();       ok &= upload_texture(T_VOID, 32, 32, false);
+	gen_face_void();  ok &= upload_texture(T_FACE_V, 64, 64, true);
 	return ok;
 }
 
@@ -2570,6 +2991,7 @@ typedef struct {
 	float reach, aspeed;          /* arm length / arm speed multipliers          */
 	bool  alive, monster, injured, ground;   /* ground: touching a floor-like surface this frame */
 	int   skin;
+	int   mform;                  /* monster form: 0 normal, 1 = the Gilla Pass VOID GORILLA (looks only) */
 	int   hat, face;              /* cosmetics worn (0 = none)                  */
 	int   holder;                 /* monster actor holding me, or -1             */
 	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
@@ -2625,11 +3047,12 @@ static void set_msg(const char *s, int frames)
 #define WAL_WORDS         7          /* magic, version, coins, owned, hat, face, check */
 
 enum { CS_HAT, CS_FACE, CS_SLOTS };
-#define COS_PER_SLOT 5
-#define NUM_COS      (CS_SLOTS * COS_PER_SLOT)
+#define COS_SHOP_N   5                   /* items per slot you can buy in the shop                         */
+#define COS_PER_SLOT 8                   /* ... plus 3 per slot that only the Gilla Pass gives (index 6..8) */
+#define NUM_COS      16
 
 typedef struct { const char *name; int price; const char *desc; } CosDef;
-/* id = slot * COS_PER_SLOT + (index - 1).  A worn index of 0 means nothing. */
+/* id = slot * 5 + (index - 1) for the shop items, 10 + slot * 3 + (index - 6) for the pass items.  A worn index of 0 means nothing. */
 static const CosDef k_cos[NUM_COS] = {
 	{ "TOP HAT",      60,  "A FANCY BLACK TOP HAT" },
 	{ "PARTY HAT",    30,  "STRIPY PARTY CONE WITH A POM" },
@@ -2640,7 +3063,14 @@ static const CosDef k_cos[NUM_COS] = {
 	{ "PINK SHADES",  60,  "ROSE TINTED GLASSES" },
 	{ "CLOWN NOSE",   30,  "HONK HONK" },
 	{ "MUSTACHE",     45,  "A VERY DISTINGUISHED MUSTACHE" },
-	{ "EYE PATCH",    50,  "ARRR" }
+	{ "EYE PATCH",    50,  "ARRR" },
+	/* Gilla Pass rewards (ids 10..15: hats 6..8, then face items 6..8). Price 0 = not for sale. */
+	{ "HALO",         0,   "A FLOATING GOLD HALO" },
+	{ "DEVIL HORNS",  0,   "TWO RED HORNS" },
+	{ "WIZARD HAT",   0,   "POINTY, PURPLE, MAGIC" },
+	{ "LASER SHADES", 0,   "GLOWING RED LENSES" },
+	{ "GOLD MONOCLE", 0,   "VERY FANCY" },
+	{ "BATTLE SCAR",  0,   "YOU SHOULD SEE THE OTHER GUY" }
 };
 static const char *k_cosTab[CS_SLOTS] = { "HATS", "FACE" };
 
@@ -2657,7 +3087,7 @@ static int  g_shopMsgT = 0;
 static bool g_mirror = false;        /* the camera looks at your own gorilla (shop): draw yourself like everybody else */
 
 static bool cos_owned(int id) { return id >= 0 && id < NUM_COS && ((g_wal.owned >> id) & 1u) != 0; }
-static int  cos_id(int slot, int idx) { return slot * COS_PER_SLOT + idx - 1; }
+static int  cos_id(int slot, int idx) { return idx <= COS_SHOP_N ? slot * COS_SHOP_N + idx - 1 : 10 + slot * 3 + (idx - COS_SHOP_N - 1); }
 static int *wal_slot(int slot) { return slot == CS_HAT ? &g_wal.hat : &g_wal.face; }
 
 static void wallet_add(int n)
@@ -2746,6 +3176,8 @@ static void shop_act(void)             /* A / second tap on a row: buy it, wear 
 		if (cos_owned(id)) {
 			if (*worn == g_shopSel) { *worn = 0; shop_say("TOOK IT OFF"); }
 			else { *worn = g_shopSel; shop_say("NOW WEARING IT"); }
+		} else if (k_cos[id].price <= 0) {
+			shop_say("UNLOCK IT IN THE GILLA PASS");
 		} else if (g_wal.coins >= (u32)k_cos[id].price) {
 			g_wal.coins -= (u32)k_cos[id].price;
 			g_wal.owned |= 1u << id;
@@ -2759,6 +3191,132 @@ static void shop_act(void)             /* A / second tap on a row: buy it, wear 
 	g_walDelay = 30;
 }
 
+
+/* ---------------------------------------------------------------------------
+ *  GILLA PASS.  Play to earn XP; every 150 XP unlocks the next of 15 tiers.  Each tier holds a reward you claim in the
+ *  pass screen (pause menu > GILLA PASS): coins, pass-only hats and face items, and at tier 10 a new monster form,
+ *  the VOID GORILLA.  Everything is saved on the SD card (sdmc:/gt3ds_pass.bin).
+ *    XP:  every 30 s survived as a runner +15,  every kill +40,  every arm ripped off +15,  a round played +20,  a round won +60.
+ * ------------------------------------------------------------------------- */
+#define PASS_PATH       "sdmc:/gt3ds_pass.bin"
+#define PASS_MAGIC      0x53504C47u
+#define PASS_WORDS      6              /* magic, version, xp, claimed, form on, check */
+#define PASS_TIERS      15
+#define XP_PER_TIER     150
+#define XP_SURVIVE_T    30.0f
+#define XP_SURVIVE      15
+#define XP_KILL         40
+#define XP_ARM          15
+#define XP_ROUND        20
+#define XP_WIN          60
+
+enum { PR_COINS, PR_HAT, PR_FACE, PR_FORM };
+typedef struct { int type, val; } PassReward;
+static const PassReward k_passRw[PASS_TIERS] = {
+	{ PR_COINS, 20 }, { PR_HAT, 6 },  { PR_COINS, 30 }, { PR_FACE, 6 }, { PR_COINS, 50 },
+	{ PR_HAT, 7 },    { PR_COINS, 40 }, { PR_FACE, 7 }, { PR_COINS, 75 }, { PR_FORM, 1 },
+	{ PR_COINS, 60 }, { PR_HAT, 8 },    { PR_COINS, 80 }, { PR_FACE, 8 }, { PR_COINS, 200 }
+};
+
+static struct { u32 xp, claimed; int formOn; float surviveT; } g_pass;
+static bool  g_passDirty = false;
+static int   g_passDelay = 0;
+static float g_xpPop = 0.0f, g_tierPop = 0.0f;       /* "+15 XP" / "TIER 3 UNLOCKED" flashes on the HUD */
+static int   g_xpPopN = 0, g_tierPopN = 0;
+static bool  g_passOpen = false;                      /* the pass screen is open (from the pause menu) */
+static int   g_passSel = 0, g_passTop = 0;
+static char  g_passMsg[48] = "";
+static int   g_passMsgT = 0;
+
+static int pass_level(void)           /* tiers unlocked so far (0..15) */
+{
+	u32 l = g_pass.xp / XP_PER_TIER;
+	return l > PASS_TIERS ? PASS_TIERS : (int)l;
+}
+
+static bool pass_has_form(void)       /* has the monster-form tier been claimed? */
+{
+	for (int t = 0; t < PASS_TIERS; t++)
+		if (k_passRw[t].type == PR_FORM) return ((g_pass.claimed >> t) & 1u) != 0;
+	return false;
+}
+
+static int pass_claimable(void)       /* how many unlocked rewards are waiting */
+{
+	int n = 0, lv = pass_level();
+	for (int t = 0; t < lv; t++) if (!((g_pass.claimed >> t) & 1u)) n++;
+	return n;
+}
+
+static void pass_xp(int n)
+{
+	if (n <= 0) return;
+	const u32 cap = (u32)(PASS_TIERS * XP_PER_TIER);
+	if (g_pass.xp >= cap) return;
+	int before = pass_level();
+	u32 nx = g_pass.xp + (u32)n;
+	if (nx > cap) nx = cap;
+	int gain = (int)(nx - g_pass.xp);
+	g_pass.xp = nx;
+	g_xpPopN = (g_xpPop > 0.0f) ? g_xpPopN + gain : gain;
+	g_xpPop = 3.0f;
+	if (pass_level() > before) { g_tierPop = 4.0f; g_tierPopN = pass_level(); }
+	g_passDirty = true;
+	g_passDelay = 30;
+}
+
+static void pass_save(void)
+{
+	u32 s[PASS_WORDS];
+	memset(s, 0, sizeof(s));
+	s[0] = PASS_MAGIC;
+	s[1] = 1u;
+	s[2] = g_pass.xp;
+	s[3] = g_pass.claimed;
+	s[4] = (u32)g_pass.formOn;
+	s[PASS_WORDS - 1] = save_check(s, PASS_WORDS - 1);
+	g_passDirty = false;
+	FILE *f = fopen(PASS_PATH, "wb");
+	if (!f) return;
+	fwrite(s, sizeof(s), 1, f);
+	fclose(f);
+}
+
+static void pass_load(void)
+{
+	memset(&g_pass, 0, sizeof(g_pass));
+	FILE *f = fopen(PASS_PATH, "rb");
+	if (!f) return;
+	u32 s[PASS_WORDS];
+	memset(s, 0, sizeof(s));
+	size_t n = fread(s, 1, sizeof(s), f);
+	fclose(f);
+	if (n != sizeof(s) || s[0] != PASS_MAGIC || s[1] != 1u || s[PASS_WORDS - 1] != save_check(s, PASS_WORDS - 1)) return;
+	g_pass.xp = s[2] > (u32)(PASS_TIERS * XP_PER_TIER) ? (u32)(PASS_TIERS * XP_PER_TIER) : s[2];
+	g_pass.claimed = s[3] & ((1u << PASS_TIERS) - 1u);
+	g_pass.formOn = s[4] ? 1 : 0;
+}
+
+/* claim the reward of tier t (0-based).  1 = claimed, 0 = not unlocked yet, -1 = already claimed */
+static int pass_claim(int t)
+{
+	if (t < 0 || t >= PASS_TIERS || pass_level() <= t) return 0;
+	if ((g_pass.claimed >> t) & 1u) return -1;
+	const PassReward *r = &k_passRw[t];
+	if (r->type == PR_COINS) wallet_add(r->val);
+	else if (r->type == PR_HAT || r->type == PR_FACE) {
+		int slot = (r->type == PR_HAT) ? CS_HAT : CS_FACE;
+		g_wal.owned |= 1u << cos_id(slot, r->val);
+		if (*wal_slot(slot) == 0) *wal_slot(slot) = r->val;       /* wear it right away if that slot is empty */
+		g_walDirty = true;
+		g_walDelay = 30;
+	} else if (r->type == PR_FORM) g_pass.formOn = 1;
+	g_pass.claimed |= 1u << t;
+	g_passDirty = true;
+	g_passDelay = 30;
+	return 1;
+}
+
 /* what your own gorilla wears: your choice, or (in the shop) the row you are looking at */
 static void cos_self_apply(void)
 {
@@ -2766,6 +3324,7 @@ static void cos_self_apply(void)
 	if (g_shopOpen) { if (g_shopTab == CS_HAT) hat = g_shopSel; else face = g_shopSel; }
 	g_act[0].hat = hat;
 	g_act[0].face = face;
+	g_act[0].mform = (g_pass.formOn && pass_has_form()) ? 1 : 0;
 }
 
 static V3 shoulder_pos(const Actor *a, int h)
@@ -4196,11 +4755,12 @@ static void actor_step(int e, const GameInput *in0, float dyaw, float dpitch)
 				} else if (kind == RIP_ARMS) {                           /* an arm (or two) comes off, the person lives on */
 					rip_arms(vi, e, ak, away);
 					if (g_online && e == 0) net_send_arm_rip(vi, ak);
+					if (e == 0) pass_xp(XP_ARM);
 					a->stun = 0.5f;
 				} else {                                                 /* the head comes off, or the body tears in half */
 					rip_actor(vi, e, away);
 					if (g_online && e == 0) net_send_rip(vi);
-					if (e == 0) wallet_add(COINS_KILL);
+					if (e == 0) { wallet_add(COINS_KILL); pass_xp(XP_KILL); }
 					a->stun = 0.8f;
 				}
 			}
@@ -4681,8 +5241,8 @@ static void start_round(void)
 		a->alive = true;
 		a->monster = (e == g_monster);
 		a->skin = (e == 0) ? g_set.furSkin : (g_set.furSkin + e) % 6;
-		a->hat = (e == 0 || (rand() & 1)) ? 0 : 1 + rand() % COS_PER_SLOT;
-		a->face = (e == 0 || (rand() & 1)) ? 0 : 1 + rand() % COS_PER_SLOT;
+		a->hat = (e == 0 || (rand() & 1)) ? 0 : 1 + rand() % COS_SHOP_N;
+		a->face = (e == 0 || (rand() & 1)) ? 0 : 1 + rand() % COS_SHOP_N;
 		a->yaw = (e == 0) ? keepYaw : frand01() * 6.28f;
 		a->pitch = (e == 0) ? keepPitch : 0.0f;
 		a->goal = nodeOf[e];
@@ -4702,6 +5262,7 @@ static void end_round(bool monsterWon)
 	g_phaseT = ROUND_END_T;
 	if (g_online && !g_partRound) { set_msg("ROUND OVER", 300); return; }     /* you only watched this one */
 	bool youWin = g_act[0].monster ? monsterWon : (g_act[0].alive && !monsterWon);
+	pass_xp(XP_ROUND + (youWin ? XP_WIN : 0));
 	if (youWin) { g_wins++; wallet_add(COINS_ROUND_WIN); } else g_losses++;
 	set_msg(youWin ? "YOU WIN THE ROUND!" : "YOU LOSE THE ROUND", 300);
 }
@@ -4907,7 +5468,8 @@ static void net_apply_pose(int s, const u8 *p)
 {
 	Actor *a = &g_act[s];
 	NetRemote *r = &g_nr[s];
-	a->skin = p[1] % 6;
+	a->skin = (p[1] & 15) % 6;
+	a->mform = (p[1] >> 4) & 1;
 	a->hat = p[7] & 15;
 	a->face = (p[7] >> 4) & 15;
 	if (a->hat > COS_PER_SLOT) a->hat = 0;
@@ -5108,7 +5670,7 @@ static void net_send_my_pose(void)
 		if (a->hand[h].held >= 0) p[0] |= (u8)((a->hand[h].part & 3) << (2 + 2 * h));
 	if (a->armOff[0]) p[0] |= 0x40;
 	if (a->armOff[1]) p[0] |= 0x80;
-	p[1] = (u8)(a->skin % 6);
+	p[1] = (u8)((a->skin % 6) | ((a->mform ? 1 : 0) << 4));      /* fur skin + monster form */
 	p[2] = (u8)clampf(ARM_REACH * st_reach() * 100.0f + 0.5f, 0.0f, 255.0f);
 	int hid[2] = { 255, 255 };
 	for (int h = 0; h < 2; h++)
@@ -5622,6 +6184,16 @@ static void net_round_tick(void)
 	if (g_phase == PH_RUNNING && !g_act[0].alive) g_deadT += DT;
 }
 
+/* every 30 seconds you stay alive as a runner in a running round = a little XP */
+static void pass_tick(void)
+{
+	const Actor *me = &g_act[0];
+	bool in = g_scene == SC_GAME && g_phase == PH_RUNNING && me->alive && !me->monster && (!g_online || (g_zone == 0 && g_net.inGame));
+	if (!in) { g_pass.surviveT = 0.0f; return; }
+	g_pass.surviveT += DT;
+	if (g_pass.surviveT >= XP_SURVIVE_T) { g_pass.surviveT -= XP_SURVIVE_T; pass_xp(XP_SURVIVE); }
+}
+
 /* One fixed 1/60 s world step: player input in, everything else follows. */
 static void update_game(const GameInput *in, float dyaw, float dpitch)
 {
@@ -5660,6 +6232,9 @@ static void update_game(const GameInput *in, float dyaw, float dpitch)
 	g_slap = fmaxf(0.0f, g_slap - 3.0f * DT);
 	g_splat = fmaxf(0.0f, g_splat - 0.5f * DT);
 	if (g_coinPop > 0.0f) g_coinPop -= DT;
+	if (g_xpPop > 0.0f) g_xpPop -= DT;
+	if (g_tierPop > 0.0f) g_tierPop -= DT;
+	pass_tick();
 	if (!(g_act[0].alive && g_act[0].holder >= 0) && g_act[0].alive) g_hurt = fmaxf(0.0f, g_hurt - 0.9f * DT);
 	g_shake = fmaxf(0.0f, g_shake - 2.5f * DT);
 	if (g_msgTimer > 0) g_msgTimer--;
@@ -5970,8 +6545,11 @@ static void shop_hud_build(VBuf *b)
 		if (cos_owned(id)) {
 			vb_text_c(b, 200, 208, 1, worn == g_shopSel ? "YOU WEAR THIS - PRESS A TO TAKE IT OFF" : "YOU OWN THIS - PRESS A TO WEAR IT", C_GREEN, true);
 		} else {
-			snprintf(buf, sizeof(buf), "PRICE %d COINS - PRESS A TO BUY", cd->price);
-			vb_text_c(b, 200, 208, 1, buf, g_wal.coins >= (u32)cd->price ? C_YELLOW : C_RED, true);
+			if (cd->price <= 0) vb_text_c(b, 200, 208, 1, "GILLA PASS REWARD - UNLOCK IT IN THE PASS (PAUSE MENU)", C_YELLOW, true);
+			else {
+				snprintf(buf, sizeof(buf), "PRICE %d COINS - PRESS A TO BUY", cd->price);
+				vb_text_c(b, 200, 208, 1, buf, g_wal.coins >= (u32)cd->price ? C_YELLOW : C_RED, true);
+			}
 		}
 	}
 	vb_text_c(b, 200, 226, 1, "D-PAD OR TOUCH   B: CLOSE", C_GREY, true);
@@ -6018,6 +6596,21 @@ static void hud_build(void)
 	if (g_coinPop > 0.0f) {                                                            /* "+10 COINS" after a win or a kill */
 		snprintf(buf, sizeof(buf), "+%d COINS", g_coinPopN);
 		vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 26, 2, buf, C_YELLOW);
+	}
+	if (g_xpPop > 0.0f) {                                                              /* "+15 XP" */
+		snprintf(buf, sizeof(buf), "+%d XP", g_xpPopN);
+		vb_text_sh(b, 392.0f - (float)text_w(buf, 2), 44, 2, buf, C_GREEN);
+	}
+	{                                                                                  /* Gilla Pass progress */
+		int lv = pass_level();
+		if (lv >= PASS_TIERS) snprintf(buf, sizeof(buf), "GILLA PASS COMPLETE");
+		else snprintf(buf, sizeof(buf), "PASS TIER %d  %d/%d XP", lv, (int)(g_pass.xp % XP_PER_TIER), XP_PER_TIER);
+		vb_text_sh(b, 392.0f - (float)text_w(buf, 1), 64, 1, buf, C_GREY);
+		if (pass_claimable() > 0 && g_phase != PH_RUNNING) vb_text_sh(b, 392.0f - (float)text_w("REWARD READY: PAUSE > GILLA PASS", 1), 74, 1, "REWARD READY: PAUSE > GILLA PASS", C_YELLOW);
+	}
+	if (g_tierPop > 0.0f) {
+		snprintf(buf, sizeof(buf), "GILLA PASS TIER %d UNLOCKED!", g_tierPopN);
+		vb_text_c(b, 200, 192, 2, buf, C_YELLOW, true);
 	}
 	snprintf(buf, sizeof(buf), "%d FPS Q%d", (int)(g_fps + 0.5f), g_quality);      /* Q0 = full detail, Q2 = the game lowered detail to keep up */
 	vb_text_sh(b, 392.0f - (float)text_w(buf, 1), 230, 1, buf, g_fps < 50.0f ? C_YELLOW : C_GREY);
@@ -6598,7 +7191,7 @@ static void return_to_menu(const char *note)
 	g_phase = PH_INTERMISSION;
 	g_msgTimer = 0;
 	g_scene = SC_MENU;
-	g_paused = false; g_infoOpen = false; g_menuOpen = false; g_hideUI = false; g_touchOwner = 0; g_shopOpen = false; grab_clear();
+	g_paused = false; g_infoOpen = false; g_passOpen = false; g_menuOpen = false; g_hideUI = false; g_touchOwner = 0; g_shopOpen = false; grab_clear();
 	snprintf(g_menuNote, sizeof(g_menuNote), "%s", note ? note : "");
 }
 
@@ -6629,12 +7222,14 @@ static void menu_frame(u32 down)
 		if (down & KEY_Y) server_edit();
 		if (down & KEY_B) name_edit();
 		if (down & KEY_X) g_infoOpen = true;
+		if (down & KEY_SELECT) up_open(g_serverHost);
 		if (tap) {
 			if (hit(px, py, 20, 42, 280, 44)) goOnline = true;
 			else if (hit(px, py, 20, 92, 280, 44)) goOffline = true;
 			else if (hit(px, py, 20, 144, 135, 26)) server_edit();
 			else if (hit(px, py, 165, 144, 135, 26)) g_infoOpen = true;
-			else if (hit(px, py, 20, 176, 280, 26)) name_edit();
+			else if (hit(px, py, 20, 176, 135, 26)) name_edit();
+			else if (hit(px, py, 165, 176, 135, 26)) up_open(g_serverHost);
 		}
 		if (goOffline) {
 			g_online = false;
@@ -6716,12 +7311,13 @@ static void menu_ui_build(void)
 		menu_btn(b, 20, 92, 280, 44, "OFFLINE", 3, g_menuSel == 1);
 		menu_btn(b, 20, 144, 135, 26, "SET SERVER NAME", 1, false);
 		menu_btn(b, 165, 144, 135, 26, "NET INFO", 1, false);
-		snprintf(buf, sizeof(buf), "YOUR NAME: %s", g_playerName[0] ? g_playerName : "(TAP TO SET)");
-		menu_btn(b, 20, 176, 280, 26, buf, 1, false);
+		snprintf(buf, sizeof(buf), "NAME: %s", g_playerName[0] ? g_playerName : "(TAP TO SET)");
+		menu_btn(b, 20, 176, 135, 26, buf, 1, false);
+		menu_btn(b, 165, 176, 135, 26, "UPDATE GAME", 1, false);
 		snprintf(buf, sizeof(buf), "SERVER: %s", g_serverHost[0] ? g_serverHost : "(NOT SET YET)");
 		vb_text(b, 8, 208, 1, buf, g_serverHost[0] ? C_CREAM : C_YELLOW);
 		if (g_menuNote[0]) vb_text(b, 8, 220, 1, g_menuNote, C_YELLOW);
-		vb_text(b, 8, 232, 1, "Y: SERVER  B: NAME  X: NET INFO  START: EXIT", C_GREY);
+		vb_text(b, 8, 232, 1, "Y:SERVER B:NAME X:INFO SELECT:UPDATE START:EXIT", C_GREY);
 	} else {
 		char st[80];
 		int s = nt_get_status(st, sizeof(st));
@@ -6832,15 +7428,76 @@ static void info_ui_build(void)              /* bottom screen: how to read the c
 	vb_flush(b, g_uiStart);
 }
 
-enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN, PA_NAME };
+/* ---------------------------------------------------------------------------
+ *  UPDATER screens (top: the facts, bottom: the buttons)
+ * ------------------------------------------------------------------------- */
+static void up_frame(u32 down)
+{
+	touchPosition tp;
+	tp.px = 0; tp.py = 0;
+	bool tap = (down & KEY_TOUCH) != 0;
+	if (tap) hidTouchRead(&tp);
+	int st = g_up.state;
+	bool act = (down & KEY_A) || (tap && hit(tp.px, tp.py, 20, 60, 280, 50));
+	bool back = (down & KEY_B) || (tap && hit(tp.px, tp.py, 20, 130, 280, 40));
+	if (back) { g_upOpen = false; return; }
+	if (!act) return;
+	if (st == UP_DONE) g_quit = true;
+	else if (st == UP_IDLE || st == UP_ERROR) up_begin(g_serverHost);
+}
+
+static void up_hud_build(void)
+{
+	VBuf *b = &g_hudB;
+	vb_init(b, g_hudStart, HUD_VERTS);
+	char buf[96], msg[80];
+	up_get_msg(msg, sizeof(msg));
+	int st = g_up.state;
+	if (st == UP_IDLE) snprintf(msg, sizeof(msg), "PRESS A TO DOWNLOAD AND INSTALL");
+	vb_rect(b, 0, 0, 400, 240, (Col){ 0.0f, 0.0f, 0.0f, 0.84f });
+	vb_text_c(b, 200, 30, 4, "UPDATER", C_YELLOW, true);
+	Col mc = (st == UP_ERROR) ? C_RED : ((st == UP_DONE) ? C_GREEN : C_WHITE);
+	vb_text_c(b, 200, 110, text_w(msg, 2) <= 380 ? 2 : 1, msg, mc, true);
+	if (st == UP_DOWNLOADING) {
+		float frac = g_up.total > 0 ? (float)g_up.got / (float)g_up.total : 0.0f;
+		vb_bar(b, 60, 150, 280, 12, frac, C_GREEN);
+		if (g_up.total > 0) snprintf(buf, sizeof(buf), "%d / %d KB", g_up.got / 1024, g_up.total / 1024);
+		else snprintf(buf, sizeof(buf), "%d KB", g_up.got / 1024);
+		vb_text_c(b, 200, 170, 1, buf, C_GREY, true);
+	}
+	if (st == UP_DONE) vb_text_c(b, 200, 150, 1, "PRESS A TO QUIT, THEN OPEN THE GAME FROM THE HOME MENU", C_CREAM, true);
+	vb_text_c(b, 200, 226, 1, g_serverHost[0] ? g_serverHost : "(NO SERVER NAME SET)", C_GREY, true);
+	vb_flush(b, g_hudStart);
+}
+
+static void up_ui_build(void)
+{
+	VBuf *b = &g_uiB;
+	vb_init(b, g_uiStart, UI_VERTS);
+	int st = g_up.state;
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	vb_text(b, 8, 10, 2, "UPDATE", C_YELLOW);
+	const char *lab = (st == UP_DONE) ? "QUIT GAME" : (st == UP_DOWNLOADING ? "PLEASE WAIT..." : (st == UP_ERROR ? "TRY AGAIN" : "DOWNLOAD + INSTALL"));
+	menu_btn(b, 20, 60, 280, 50, lab, 2, st == UP_IDLE || st == UP_DONE);
+	menu_btn(b, 20, 130, 280, 40, "BACK", 2, false);
+	vb_text(b, 8, 186, 1, "DOWNLOADS THE NEWEST .CIA FROM YOUR GITHUB RELEASE", C_GREY);
+	vb_text(b, 8, 198, 1, "AND INSTALLS IT. THEN OPEN IT FROM THE HOME MENU.", C_GREY);
+	vb_text(b, 8, 232, 1, "A: BUTTON   B: BACK", C_GREY);
+	vb_flush(b, g_uiStart);
+}
+
+static void pass_frame(u32 down);
+enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN, PA_NAME, PA_PASS };
 #define PAUSE_Y0    42
-#define PAUSE_STEP  32
-#define PAUSE_H     28
+#define PAUSE_STEP  27
+#define PAUSE_H     24
 
 static int pause_items(int *ids)             /* which rows the pause menu has (NET INFO only makes sense online) */
 {
 	int n = 0;
 	ids[n++] = PA_RESUME;
+	ids[n++] = PA_PASS;
 	if (!g_online) ids[n++] = PA_RESPAWN;
 	if (g_online) ids[n++] = PA_MIC;
 	if (g_online) ids[n++] = PA_INFO;
@@ -6852,12 +7509,13 @@ static int pause_items(int *ids)             /* which rows the pause menu has (N
 
 static void pause_frame(u32 down)
 {
+	if (g_passOpen) { pass_frame(down); return; }
 	if (g_infoOpen) { info_frame(down); return; }
 	touchPosition tp;
 	tp.px = 0; tp.py = 0;
 	bool tap = (down & KEY_TOUCH) != 0;
 	if (tap) hidTouchRead(&tp);
-	int ids[6];
+	int ids[8];
 	int n = pause_items(ids);
 	int pick = -1;
 	if (g_pauseSel >= n) g_pauseSel = 0;
@@ -6872,6 +7530,7 @@ static void pause_frame(u32 down)
 	switch (ids[pick]) {
 	case PA_RESUME: g_paused = false; g_touchOwner = 0; break;
 	case PA_RESPAWN: g_paused = false; g_touchOwner = 0; reset_player(); break;
+	case PA_PASS:   g_passOpen = true; g_passSel = pass_level() < PASS_TIERS ? pass_level() : PASS_TIERS - 1; g_passMsgT = 0; break;
 	case PA_MIC:    voice_toggle_mute(); break;
 	case PA_INFO:   g_infoOpen = true; break;
 	case PA_NAME:   name_edit(); break;
@@ -6888,10 +7547,10 @@ static void pause_ui_build(void)
 	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
 	vb_text(b, 8, 10, 2, "PAUSED", C_YELLOW);
 	vb_text(b, 120, 14, 1, g_online ? "ONLINE: THE GAME KEEPS RUNNING" : "OFFLINE: THE GAME IS STOPPED", C_CREAM);
-	int ids[6];
+	int ids[8];
 	int n = pause_items(ids);
 	for (int i = 0; i < n; i++) {
-		const char *lab = (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_NAME ? "SET NAME" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"))));
+		const char *lab = (ids[i] == PA_PASS) ? "GILLA PASS" : (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_NAME ? "SET NAME" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"))));
 		menu_btn(b, 20, (float)(PAUSE_Y0 + i * PAUSE_STEP), 280, (float)PAUSE_H, lab, 2, i == g_pauseSel);
 	}
 	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B / START: RESUME", C_GREY);
@@ -6904,7 +7563,7 @@ static void pause_ui_build(void)
 #define SHOP_TAB_Y    38
 #define SHOP_TAB_H    24
 #define SHOP_ROW_Y0   66
-#define SHOP_ROW_STEP 26
+#define SHOP_ROW_STEP 17
 
 static void shop_close(void)
 {
@@ -6968,27 +7627,185 @@ static void shop_ui_build(void)
 	for (int i = 0; i <= COS_PER_SLOT; i++) {
 		float y = (float)(SHOP_ROW_Y0 + i * SHOP_ROW_STEP);
 		bool sel = (i == g_shopSel);
-		if (sel) vb_rect(b, 5, y - 1, 310, 26, C_YELLOW);
-		vb_rect(b, 6, y, 308, 24, sel ? C_PANEL2 : C_PANEL);
+		if (sel) vb_rect(b, 5, y - 1, 310, 18, C_YELLOW);
+		vb_rect(b, 6, y, 308, 16, sel ? C_PANEL2 : C_PANEL);
 		int id = i ? cos_id(g_shopTab, i) : -1;
-		vb_text(b, 14, y + 5, 2, i ? k_cos[id].name : "NOTHING", C_CREAM);
+		vb_text(b, 14, y, 2, i ? k_cos[id].name : "NOTHING", C_CREAM);
 		const char *st = NULL;
 		Col sc = C_CREAM;
 		if (i == 0) { if (worn == 0) { st = "WORN"; sc = C_GREEN; } }
 		else if (worn == i) { st = "WORN"; sc = C_GREEN; }
 		else if (cos_owned(id)) { st = "OWNED"; sc = C_CREAM; }
 		if (st) {
-			vb_text(b, 306.0f - (float)text_w(st, 2), y + 5, 2, st, sc);
+			vb_text(b, 306.0f - (float)text_w(st, 2), y, 2, st, sc);
+		} else if (i > 0 && k_cos[id].price <= 0) {
+			vb_text(b, 306.0f - (float)text_w("PASS ONLY", 2), y, 2, "PASS ONLY", C_GREY);
 		} else if (i > 0) {
 			snprintf(buf, sizeof(buf), "%d", k_cos[id].price);
 			float w = (float)text_w(buf, 2);
-			vb_text(b, 306.0f - w, y + 5, 2, buf, g_wal.coins >= (u32)k_cos[id].price ? C_GREEN : C_RED);
-			vb_rect(b, 306.0f - w - 18.0f, y + 6, 12, 12, C_YELLOW);
-			vb_rect(b, 306.0f - w - 16.0f, y + 8, 8, 8, gold);
+			vb_text(b, 306.0f - w, y, 2, buf, g_wal.coins >= (u32)k_cos[id].price ? C_GREEN : C_RED);
+			vb_rect(b, 306.0f - w - 18.0f, y + 2, 12, 12, C_YELLOW);
+			vb_rect(b, 306.0f - w - 16.0f, y + 4, 8, 8, gold);
 		}
 	}
 	vb_text(b, 6, 224, 1, "D-PAD OR TAP   A OR TAP TWICE: BUY / WEAR", C_GREY);
 	vb_text(b, 6, 232, 1, g_shopMsgT > 0 ? g_shopMsg : "B: CLOSE", g_shopMsgT > 0 ? C_YELLOW : C_GREY);
+	vb_flush(b, g_uiStart);
+}
+
+/* ---------------------------------------------------------------------------
+ *  THE GILLA PASS SCREEN (bottom: the 15 tiers, top: your progress and the selected reward)
+ * ------------------------------------------------------------------------- */
+#define PASS_ROW_Y0   40
+#define PASS_ROW_STEP 30
+#define PASS_ROWS     5
+
+static void pass_reward_name(int t, char *out, size_t n)
+{
+	const PassReward *r = &k_passRw[t];
+	switch (r->type) {
+	case PR_COINS: snprintf(out, n, "%d COINS", r->val); break;
+	case PR_HAT:   snprintf(out, n, "HAT: %s", k_cos[cos_id(CS_HAT, r->val)].name); break;
+	case PR_FACE:  snprintf(out, n, "FACE: %s", k_cos[cos_id(CS_FACE, r->val)].name); break;
+	default:       snprintf(out, n, "NEW MONSTER: VOID GORILLA"); break;
+	}
+}
+
+static void pass_say(const char *s)
+{
+	snprintf(g_passMsg, sizeof(g_passMsg), "%s", s);
+	g_passMsgT = 150;
+}
+
+static void pass_try_claim(void)
+{
+	int r = pass_claim(g_passSel);
+	if (r > 0) {
+		char nm[40], m[48];
+		pass_reward_name(g_passSel, nm, sizeof(nm));
+		snprintf(m, sizeof(m), "CLAIMED: %.30s", nm);
+		pass_say(m);
+	} else if (r == 0) pass_say("NOT UNLOCKED YET - KEEP PLAYING");
+	else pass_say("ALREADY CLAIMED");
+}
+
+static void pass_toggle_form(void)
+{
+	if (!pass_has_form()) { pass_say("CLAIM TIER 10 TO GET THE VOID GORILLA"); return; }
+	g_pass.formOn ^= 1;
+	g_passDirty = true;
+	g_passDelay = 30;
+	pass_say(g_pass.formOn ? "VOID GORILLA ON (WHEN YOU ARE THE MONSTER)" : "NORMAL MONSTER");
+}
+
+static void pass_frame(u32 down)
+{
+	touchPosition tp;
+	tp.px = 0; tp.py = 0;
+	bool tap = (down & KEY_TOUCH) != 0;
+	if (tap) hidTouchRead(&tp);
+	bool act = false;
+	if (g_passMsgT > 0) g_passMsgT--;
+	if (down & KEY_B) { g_passOpen = false; return; }
+	if (down & KEY_DUP)   g_passSel = (g_passSel + PASS_TIERS - 1) % PASS_TIERS;
+	if (down & KEY_DDOWN) g_passSel = (g_passSel + 1) % PASS_TIERS;
+	if (down & KEY_A) act = true;
+	if (down & KEY_X) pass_toggle_form();
+	if (tap) {
+		if (hit(tp.px, tp.py, 248, 196, 66, 30)) { g_passOpen = false; return; }
+		else if (hit(tp.px, tp.py, 6, 196, 96, 30)) act = true;
+		else if (hit(tp.px, tp.py, 108, 196, 134, 30)) pass_toggle_form();
+		else if (hit(tp.px, tp.py, 288, PASS_ROW_Y0, 28, 70)) g_passSel = clampi(g_passSel - 1, 0, PASS_TIERS - 1);
+		else if (hit(tp.px, tp.py, 288, PASS_ROW_Y0 + 80, 28, 70)) g_passSel = clampi(g_passSel + 1, 0, PASS_TIERS - 1);
+		else if (tp.px < 286 && tp.py >= PASS_ROW_Y0 && tp.py < PASS_ROW_Y0 + PASS_ROWS * PASS_ROW_STEP) {
+			int row = g_passTop + (tp.py - PASS_ROW_Y0) / PASS_ROW_STEP;
+			if (row >= 0 && row < PASS_TIERS) { if (row == g_passSel) act = true; else g_passSel = row; }
+		}
+	}
+	if (g_passSel < g_passTop) g_passTop = g_passSel;
+	if (g_passSel >= g_passTop + PASS_ROWS) g_passTop = g_passSel - PASS_ROWS + 1;
+	g_passTop = clampi(g_passTop, 0, PASS_TIERS - PASS_ROWS);
+	if (act) pass_try_claim();
+}
+
+static void pass_hud_build(void)
+{
+	VBuf *b = &g_hudB;
+	vb_init(b, g_hudStart, HUD_VERTS);
+	char buf[96], nm[48];
+	int lv = pass_level();
+	vb_rect(b, 0, 0, 400, 240, (Col){ 0.0f, 0.0f, 0.0f, 0.84f });
+	vb_text_c(b, 200, 8, 4, "GILLA PASS", C_YELLOW, true);
+	if (lv >= PASS_TIERS) snprintf(buf, sizeof(buf), "ALL %d TIERS UNLOCKED", PASS_TIERS);
+	else snprintf(buf, sizeof(buf), "TIER %d   %d / %d XP TO THE NEXT", lv, (int)(g_pass.xp % XP_PER_TIER), XP_PER_TIER);
+	vb_text_c(b, 200, 46, 1, buf, C_CREAM, true);
+	vb_bar(b, 100, 58, 200, 9, lv >= PASS_TIERS ? 1.0f : (float)(g_pass.xp % XP_PER_TIER) / (float)XP_PER_TIER, C_GREEN);
+
+	const int t = g_passSel;
+	pass_reward_name(t, nm, sizeof(nm));
+	snprintf(buf, sizeof(buf), "TIER %d REWARD", t + 1);
+	vb_text_c(b, 200, 82, 1, buf, C_GREY, true);
+	vb_text_c(b, 200, 94, text_w(nm, 2) <= 380 ? 2 : 1, nm, C_WHITE, true);
+	bool claimed = ((g_pass.claimed >> t) & 1u) != 0;
+	if (claimed) vb_text_c(b, 200, 116, 1, "CLAIMED", C_GREY, true);
+	else if (lv > t) vb_text_c(b, 200, 116, 1, "READY - PRESS A TO CLAIM IT", C_GREEN, true);
+	else { snprintf(buf, sizeof(buf), "LOCKED - NEEDS %d XP IN TOTAL", (t + 1) * XP_PER_TIER); vb_text_c(b, 200, 116, 1, buf, C_RED, true); }
+	if (k_passRw[t].type == PR_FORM)
+		vb_text_c(b, 200, 130, 1, "A BIGGER DARK MONSTER WITH HORNS AND PURPLE EYES", C_CREAM, true);
+
+	vb_text_c(b, 200, 152, 1, "HOW TO EARN XP", C_YELLOW, true);
+	vb_text_c(b, 200, 164, 1, "EVERY 30 SECONDS YOU SURVIVE: +15", C_CREAM, true);
+	vb_text_c(b, 200, 174, 1, "EVERY KILL: +40    EVERY ARM RIPPED OFF: +15", C_CREAM, true);
+	vb_text_c(b, 200, 184, 1, "PLAY A ROUND: +20    WIN IT: +60", C_CREAM, true);
+	snprintf(buf, sizeof(buf), "MONSTER FORM: %s", !pass_has_form() ? "LOCKED (TIER 10)" : (g_pass.formOn ? "VOID GORILLA" : "NORMAL"));
+	vb_text_c(b, 200, 204, 1, buf, pass_has_form() ? C_GREEN : C_GREY, true);
+	snprintf(buf, sizeof(buf), "COINS %u", (unsigned)g_wal.coins);
+	vb_text_c(b, 200, 226, 1, buf, C_YELLOW, true);
+	vb_flush(b, g_hudStart);
+}
+
+static void pass_ui_build(void)
+{
+	VBuf *b = &g_uiB;
+	vb_init(b, g_uiStart, UI_VERTS);
+	char buf[64], nm[48];
+	const Col dark = { 0.05f, 0.04f, 0.02f, 1.0f };
+	int lv = pass_level();
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	vb_text(b, 8, 10, 2, "GILLA PASS", C_YELLOW);
+	snprintf(buf, sizeof(buf), "TIER %d", lv);
+	vb_text(b, 314.0f - (float)text_w(buf, 2), 10, 2, buf, C_WHITE);
+
+	for (int i = 0; i < PASS_ROWS; i++) {
+		int t = g_passTop + i;
+		if (t >= PASS_TIERS) break;
+		float y = (float)(PASS_ROW_Y0 + i * PASS_ROW_STEP);
+		bool sel = (t == g_passSel), unlocked = lv > t, claimed = ((g_pass.claimed >> t) & 1u) != 0;
+		if (sel) vb_rect(b, 5, y - 1, 280, 30, C_YELLOW);
+		vb_rect(b, 6, y, 278, 28, sel ? C_PANEL2 : C_PANEL);
+		snprintf(buf, sizeof(buf), "%d", t + 1);
+		vb_text(b, 12, y + 6, 2, buf, unlocked ? C_YELLOW : C_GREY);
+		pass_reward_name(t, nm, sizeof(nm));
+		vb_text(b, 48, y + 4, 1, nm, claimed ? C_GREY : C_WHITE);
+		if (claimed) vb_text(b, 48, y + 15, 1, "CLAIMED", C_GREY);
+		else if (unlocked) vb_text(b, 48, y + 15, 1, "READY - PRESS A TO CLAIM", C_GREEN);
+		else { snprintf(buf, sizeof(buf), "LOCKED - %d XP", (t + 1) * XP_PER_TIER); vb_text(b, 48, y + 15, 1, buf, C_RED); }
+	}
+	vb_rect(b, 288, PASS_ROW_Y0, 28, 70, C_PANEL2);
+	vb_text_c(b, 302, PASS_ROW_Y0 + 31, 1, "UP", C_YELLOW, false);
+	vb_rect(b, 288, PASS_ROW_Y0 + 80, 28, 70, C_PANEL2);
+	vb_text_c(b, 302, PASS_ROW_Y0 + 111, 1, "DN", C_YELLOW, false);
+
+	bool canClaim = lv > g_passSel && !((g_pass.claimed >> g_passSel) & 1u);
+	vb_rect(b, 6, 196, 96, 30, canClaim ? C_YELLOW : C_PANEL);
+	vb_text_c(b, 54, 204, 2, "CLAIM", canClaim ? dark : C_GREY, false);
+	vb_rect(b, 108, 196, 134, 30, C_PANEL2);
+	vb_text_c(b, 175, 200, 1, "MONSTER FORM", C_CREAM, false);
+	vb_text_c(b, 175, 212, 1, !pass_has_form() ? "LOCKED" : (g_pass.formOn ? "VOID GORILLA" : "NORMAL"), pass_has_form() ? C_GREEN : C_GREY, false);
+	vb_rect(b, 248, 196, 66, 30, C_PANEL2);
+	vb_text_c(b, 281, 204, 2, "BACK", C_CREAM, false);
+	vb_text(b, 6, 232, 1, g_passMsgT > 0 ? g_passMsg : "D-PAD OR TAP   A: CLAIM   X: FORM   B: BACK", g_passMsgT > 0 ? C_YELLOW : C_GREY);
 	vb_flush(b, g_uiStart);
 }
 
@@ -7043,12 +7860,13 @@ static bool grabbable_near(int h)
 
 /* ---- trigger grab ----
  * The two shoulder triggers of one side move that hand up (L / R) and down (ZL / ZR).  Pressing BOTH at the same moment
- * (or within a few frames of each other) does not move the arm: it TOGGLES grab for that hand.  So that the arm does not
- * twitch while the game waits to see if the second trigger follows, a single trigger only starts moving the hand once it
- * has been held for TRIG_CHORD_FRAMES frames.  Old 3DS (only L and R): each trigger lowers its hand and toggles grab if something is in reach. */
+ * (or within a few frames of each other) does not move the arm: it TOGGLES grab for that hand.  A single trigger moves the
+ * hand right away (no waiting); if the second trigger then follows within TRIG_CHORD_FRAMES frames it was a grab, and the
+ * hand is put back to the height it had before the press.  Old 3DS (only L and R): each trigger lowers its hand and toggles grab if something is in reach. */
 #define TRIG_CHORD_FRAMES 5
 static int  g_trigAge[4];                       /* frames each trigger has been held: L, ZL, R, ZR */
 static bool g_trigChord[2];                     /* a "both triggers" press is in progress (arm stays still until both are let go) */
+static float g_trigY[2];                       /* hand height before a trigger press began (put back if the press turns out to be a grab) */
 
 /* Turns hardware state into a GameInput + this frame's D-Pad yaw change */
 static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down, u32 held)
@@ -7109,10 +7927,14 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 	 * OLD 3DS: L / R hold that hand down, and a press also toggles grab for it, but only when something is in reach (or to let
 	 * go).  A / B do not grab (except in the walking styles, where L / ZL are busy pulling arms apart). */
 	{
+		const int prevAge[4] = { g_trigAge[0], g_trigAge[1], g_trigAge[2], g_trigAge[3] };
 		g_trigAge[0] = (held & KEY_L)  ? g_trigAge[0] + 1 : 0;
 		g_trigAge[1] = (held & KEY_ZL) ? g_trigAge[1] + 1 : 0;
 		g_trigAge[2] = (held & KEY_R)  ? g_trigAge[2] + 1 : 0;
 		g_trigAge[3] = (held & KEY_ZR) ? g_trigAge[3] + 1 : 0;
+		for (int h = 0; h < 2; h++)                 /* a new press starts: remember where the hand was */
+			if (prevAge[2 * h] == 0 && prevAge[2 * h + 1] == 0 && (g_trigAge[2 * h] > 0 || g_trigAge[2 * h + 1] > 0))
+				g_trigY[h] = g_act[0].hand[h].y;
 		bool toggle[2] = { false, false };
 		if (walk_style()) {
 			g_trigChord[0] = g_trigChord[1] = false;
@@ -7124,17 +7946,16 @@ static void read_input(GameInput *in, float *dpadYaw, float *dpadPitch, u32 down
 			for (int h = 0; h < 2; h++) {           /* L + ZL = left hand, R + ZR = right hand */
 				int a = g_trigAge[2 * h], b = g_trigAge[2 * h + 1];
 				if (a > 0 && b > 0) {
-					if (!g_trigChord[h] && abs(a - b) < TRIG_CHORD_FRAMES) { g_trigChord[h] = true; toggle[h] = true; }
+					if (!g_trigChord[h] && abs(a - b) < TRIG_CHORD_FRAMES) { g_trigChord[h] = true; toggle[h] = true; g_act[0].hand[h].y = g_trigY[h]; }   /* it was a grab: undo the little bit the arm moved */
 				} else if (a == 0 && b == 0) g_trigChord[h] = false;
 			}
 		}
-		const int W = TRIG_CHORD_FRAMES;
 		if (g_o3ds) {
 			in->ydir[0] = (held & KEY_L) ? -1 : 0;  /* old 3DS: L / R hold that hand down (it springs back to ready when let go) */
 			in->ydir[1] = (held & KEY_R) ? -1 : 0;
 		} else {
 			for (int h = 0; h < 2; h++) {
-				bool up = g_trigAge[2 * h] > W, dn = g_trigAge[2 * h + 1] > W;
+				bool up = g_trigAge[2 * h] > 0, dn = g_trigAge[2 * h + 1] > 0;      /* the arm moves the moment a trigger goes down */
 				if (g_trigChord[h]) up = dn = false;
 				in->ydir[h] = (up ? 1 : 0) + (dn ? -1 : 0);
 			}
@@ -7600,6 +8421,29 @@ static void draw_cosmetics(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float
 		cx_ell(&c, 0.0f, 0.160f, -0.005f, 0.113f, 0.085f, 0.113f, CT(0.55f, 0.35f, 0.15f));
 		cx_ell(&c, 0.0f, 0.125f, -0.005f, 0.117f, 0.014f, 0.117f, CT(0.20f, 0.12f, 0.06f));
 		break;
+	case 6:                                                       /* HALO: a ring of little gold beads over the head */
+		for (int i = 0; i < 10; i++) {
+			float an = (float)i * (2.0f * PI_F / 10.0f);
+			cx_ell(&c, cosf(an) * 0.11f, 0.30f, sinf(an) * 0.11f - 0.01f, 0.020f, 0.016f, 0.020f, CT(1.00f, 0.90f, 0.35f));
+		}
+		break;
+	case 7:                                                       /* DEVIL HORNS */
+		for (int sd = -1; sd <= 1; sd += 2) {
+			float fs = (float)sd;
+			cx_ell(&c, fs * 0.080f, 0.150f, 0.020f, 0.032f, 0.045f, 0.032f, CT(0.75f, 0.05f, 0.08f));
+			cx_ell(&c, fs * 0.100f, 0.205f, 0.020f, 0.024f, 0.040f, 0.024f, CT(0.75f, 0.05f, 0.08f));
+			cx_ell(&c, fs * 0.118f, 0.250f, 0.020f, 0.015f, 0.032f, 0.015f, CT(0.55f, 0.03f, 0.05f));
+		}
+		break;
+	case 8: {                                                     /* WIZARD HAT */
+		static const float ys[4] = { 0.165f, 0.235f, 0.305f, 0.375f };
+		static const float rr[4] = { 0.115f, 0.085f, 0.058f, 0.034f };
+		cx_ell(&c, 0.0f, 0.110f, -0.005f, 0.210f, 0.012f, 0.195f, CT(0.30f, 0.12f, 0.55f));
+		for (int i = 0; i < 4; i++) cx_ell(&c, 0.0f, ys[i], -0.005f, rr[i], 0.045f, rr[i], CT(0.38f, 0.16f, 0.70f));
+		cx_ell(&c, 0.0f, 0.130f, -0.005f, 0.120f, 0.012f, 0.120f, CT(1.00f, 0.80f, 0.15f));
+		cx_ell(&c, 0.0f, 0.425f, -0.005f, 0.026f, 0.026f, 0.026f, CT(1.00f, 0.90f, 0.20f));
+		break;
+	}
 	default: break;
 	}
 	if (tier > 1) return;                                         /* far away: only the hat */
@@ -7627,12 +8471,30 @@ static void draw_cosmetics(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float
 		draw_limb(vp, head_pt(hc, r, uh, fh, sc, k, -0.0465f, 0.000f, 0.148f), head_pt(hc, r, uh, fh, sc, k, -0.112f, 0.030f, 0.095f),
 				  0.012f * k, T_WHITE, CT(0.03f, 0.03f, 0.04f));
 		break;
+	case 6:                                                       /* LASER SHADES */
+		cx_glasses(&c, CT(1.00f, 0.05f, 0.05f), CT(0.06f, 0.06f, 0.07f), 0.043f, 0.034f);
+		break;
+	case 7:                                                       /* GOLD MONOCLE (right eye) */
+		for (int i = 0; i < 8; i++) {
+			float an = (float)i * (2.0f * PI_F / 8.0f);
+			cx_ell(&c, 0.050f + cosf(an) * 0.046f, 0.016f + sinf(an) * 0.046f, 0.162f, 0.008f, 0.008f, 0.008f, CT(1.00f, 0.80f, 0.15f));
+		}
+		cx_box(&c, 0.100f, -0.030f, 0.140f, 0.003f, 0.040f, 0.003f, CT(1.00f, 0.80f, 0.15f));
+		break;
+	case 8:                                                       /* BATTLE SCAR over the left eye */
+		cx_box(&c, -0.050f, 0.020f, 0.162f, 0.004f, 0.055f, 0.004f, CT(0.75f, 0.12f, 0.12f));
+		for (int i = -1; i <= 1; i++) cx_box(&c, -0.050f, 0.020f + 0.028f * (float)i, 0.164f, 0.014f, 0.003f, 0.003f, CT(0.92f, 0.88f, 0.80f));
+		break;
 	default: break;
 	}
 }
 
 /* Head, brow ridge, ears and the painted face.  hc = head centre, r / uh / fh = head axes, sc = stretch, k = size.
  * tier 0 = everything, 1 = no brow, 2 = just the head. */
+static bool g_headVoid = false;      /* draw_head: use the VOID GORILLA face */
+
+static float mon_k(const Actor *a) { return a->monster ? (a->mform ? 1.45f : 1.25f) : 1.0f; }    /* the monster is bigger (the void form most) */
+
 static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, int tier, bool monster, int fur, int hat, int face)
 {
 	static const float browTint[4] = { 0.50f, 0.45f, 0.42f, 1.0f };       /* the brow is the fur, just darker */
@@ -7644,7 +8506,7 @@ static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, i
 			draw_ell(vp, head_pt(hc, r, uh, fh, sc, k, 0.152f * (float)s, 0.010f, -0.010f), r, uh, fh, 0.022f * k * sc.x, 0.046f * k * sc.y, 0.046f * k * sc.z, 2, fur, k_white);
 		M4 m = m4_basis(v3mul(r, 0.29f * k * sc.x), v3mul(uh, 0.31f * k * sc.y), v3mul(fh, 0.30f * k * sc.z), hc);
 		M4 mvp = m4_mul(vp, &m);
-		draw_range(&mvp, monster ? T_FACE_M : T_FACE, g_faceStart, g_faceCount, k_white);
+		draw_range(&mvp, monster ? (g_headVoid ? T_FACE_V : T_FACE_M) : T_FACE, g_faceStart, g_faceCount, k_white);
 	}
 	if (hat || face) draw_cosmetics(vp, hc, r, uh, fh, sc, k, tier, hat, face);
 }
@@ -7663,8 +8525,9 @@ static void draw_actor(const M4 *vp, int e)
 	const Actor *a = &g_act[e];
 	if (!a->alive) return;
 	const bool self = (e == 0) && !g_mirror;
-	const int fur = T_FUR0 + a->skin;
-	const float k = a->monster ? 1.25f : 1.0f;          /* the monster is bigger                */
+	const bool vf = a->monster && a->mform;             /* the Gilla Pass VOID GORILLA            */
+	const int fur = vf ? T_VOID : T_FUR0 + a->skin;
+	const float k = mon_k(a);                           /* the monster is bigger                */
 	const float kb = self ? 1.0f : k;                   /* ... except for your own body          */
 	const int tier = self ? 0 : lod_at(a->pos, 0);
 	Pose pz;
@@ -7683,7 +8546,21 @@ static void draw_actor(const M4 *vp, int e)
 		const float pp = clampf(a->pitch, -0.6f, 0.6f), cp = cosf(pp), sp = sinf(pp);
 		const V3 fh = v3add(v3mul(pz.f, cp), v3mul(pz.up, sp));       /* the head looks up / down with the player */
 		const V3 uh = v3add(v3mul(pz.up, cp), v3mul(pz.f, -sp));
+		g_headVoid = vf;
 		draw_head(vp, pose_pt(&pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f), pz.r, uh, fh, pz.sc, k, tier, a->monster, fur, a->hat, a->face);
+		g_headVoid = false;
+		if (vf) {                                                                 /* two curved horns */
+			static const float horn[4] = { 0.16f, 0.10f, 0.22f, 1.0f };
+			const V3 hc = pose_pt(&pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f);
+			for (int sd = -1; sd <= 1; sd += 2) {
+				const float fs = (float)sd;
+				V3 b0 = v3add(hc, v3add(v3mul(pz.r, 0.09f * k * fs), v3mul(uh, 0.13f * k)));
+				V3 b1 = v3add(b0, v3add(v3mul(pz.r, 0.07f * k * fs), v3mul(uh, 0.12f * k)));
+				V3 b2 = v3add(b1, v3add(v3mul(pz.r, 0.02f * k * fs), v3mul(uh, 0.14f * k)));
+				draw_limb_e(vp, b0, b1, 0.065f * k, 2, T_WHITE, horn);
+				draw_limb_e(vp, b1, b2, 0.040f * k, 2, T_WHITE, horn);
+			}
+		}
 	}
 
 	/* arms and fists */
@@ -7716,14 +8593,14 @@ static void draw_actor_overlay(const M4 *vp, int e)
 	const Actor *a = &g_act[e];
 	if (!a->alive) return;
 	const bool self = (e == 0) && !g_mirror;
-	const float k = a->monster ? 1.25f : 1.0f;
+	const float k = mon_k(a);
 	const float kb = self ? 1.0f : k;
 	const int tier = self ? 0 : lod_at(a->pos, 0);
 	Pose pz;
 	actor_pose(a, e, &pz);
 	if (a->monster || a->holder >= 0) {                     /* red shell round the body (and the head) */
 		float al = a->monster ? 0.38f : 0.25f + 0.5f * a->tear;
-		float tint[4] = { a->monster ? 1.0f : 0.85f, a->monster ? 0.10f : 0.0f, 0.05f, al };
+		float tint[4] = { a->monster ? (a->mform ? 0.55f : 1.0f) : 0.85f, a->monster ? (a->mform ? 0.12f : 0.10f) : 0.0f, a->monster && a->mform ? 0.95f : 0.05f, al };
 		draw_ellp(vp, &pz, 0.0f, -0.17f, 0.03f, 0.28f * kb * 1.07f, 0.25f * kb * 1.07f, 0.24f * kb * 1.07f, lod_at(a->pos, 1), T_WHITE, tint);
 		if (!self)
 			draw_ellp(vp, &pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f, 0.145f * k * 1.09f, 0.155f * k * 1.09f, 0.150f * k * 1.09f, lod_at(a->pos, 1), T_WHITE, tint);
@@ -8072,7 +8949,6 @@ static void update_fov(void)
 int main(int argc, char **argv)
 {
 	(void)argc; (void)argv;
-
 	gfxInitDefault();
 	gfxSet3D(true);
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
@@ -8132,6 +9008,7 @@ int main(int argc, char **argv)
 
 		load_game();
 		wallet_load();
+		pass_load();
 		apply_console_mode();
 		srand((unsigned)osGetTime());
 		sfx_init();                                /* build the sound effects */
@@ -8170,6 +9047,7 @@ int main(int argc, char **argv)
 				if (g_shopOpen) g_shopOpen = false; else g_paused = !g_paused;      /* START closes the shop first */
 				grab_clear();
 				g_infoOpen = false;
+				g_passOpen = false;
 				g_pauseSel = 0;
 				g_touchOwner = 0;
 			} else {
@@ -8185,7 +9063,9 @@ int main(int argc, char **argv)
 		float dyaw, dpitch;
 		process_gyro(raw, &dyaw, &dpitch);
 
-		if (g_scene == SC_GAME) {
+		if (g_upOpen) {
+			up_frame(down);
+		} else if (g_scene == SC_GAME) {
 			if (g_shopOpen && !(g_online && g_zone == 1)) g_shopOpen = false;      /* the shop only exists in the hangout */
 			const bool menuWas = g_paused || g_shopOpen;      /* a button that was pressed inside a menu must not also reach the game */
 			if (g_paused) pause_frame(down); else if (g_shopOpen) shop_frame(down);           /* the pause menu: resume / net info / main menu / quit */
@@ -8213,6 +9093,7 @@ int main(int argc, char **argv)
 		} else {
 			menu_frame(down);
 		}
+		if (g_quit) break;
 
 		sfx_stretch_apply(g_scene == SC_GAME && !(g_paused && !g_online));      /* rubber squeak follows the stretch (silent in menus / offline pause) */
 		if (g_vc.on && !(g_online && g_scene == SC_GAME)) voice_stop();      /* left the online game: microphone + speakers off */
@@ -8220,6 +9101,7 @@ int main(int argc, char **argv)
 		/* settings auto-save (debounced so rapid taps make one write) */
 		if (g_saveDirty && --g_saveDelay <= 0) save_game();
 		if (g_walDirty && --g_walDelay <= 0) wallet_save();          /* coins / cosmetics */
+		if (g_passDirty && --g_passDelay <= 0) pass_save();          /* Gilla Pass xp / rewards */
 
 		g_mirror = (g_scene == SC_GAME && g_shopOpen);
 		if (g_scene == SC_GAME) cos_self_apply();
@@ -8229,7 +9111,9 @@ int main(int argc, char **argv)
 		float iod = osGet3DSliderState() * STEREO_IOD_MAX;
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);        /* locks to the 60 Hz refresh */
-		if (g_infoOpen)              { info_hud_build(); info_ui_build(); }      /* NETWORK INFO, on top of everything */
+		if (g_upOpen)                { up_hud_build(); up_ui_build(); }
+		else if (g_infoOpen)         { info_hud_build(); info_ui_build(); }
+		else if (g_passOpen && g_scene == SC_GAME) { pass_hud_build(); pass_ui_build(); }      /* NETWORK INFO, on top of everything */
 		else if (g_scene == SC_GAME) { hud_build(); if (g_paused) pause_ui_build(); else if (g_shopOpen) shop_ui_build(); else ui_build(); }   /* dynamic text, written after the GPU finished the last frame */
 		else                         { menu_hud_build(); menu_ui_build(); }
 		names_build();
@@ -8241,6 +9125,8 @@ int main(int argc, char **argv)
 
 	if (g_saveDirty) save_game();
 	if (g_walDirty) wallet_save();
+	if (g_passDirty) pass_save();
+	for (int i = 0; i < 150 && g_up.threads > 0; i++) svcSleepThread(10000000LL);   /* let a running update finish */
 	nt_shutdown();
 	voice_stop();
 	sfx_shutdown();
