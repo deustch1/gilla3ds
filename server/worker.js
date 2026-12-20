@@ -35,6 +35,8 @@ const SILENT_MS = 8000;           // a 3DS that sends nothing for this long is d
 
 const WAIT = 0, INTER = 1, RUN = 2, END = 3;
 
+const UPDATE_URL = "https://github.com/deustch1/gilla3ds/releases/download/release/gilla3ds.cia";   // the .cia the in-game updater installs
+
 const MAX_ROOMS = 8;              // how many separate 6-player rooms exist (8 rooms = 48 players)
 
 export default {
@@ -54,6 +56,15 @@ export default {
       }
       // (if every room is full the player goes to room 0, which tells the game "full")
       return env.ROOM.get(env.ROOM.idFromName("room-" + chosen)).fetch(request);
+    }
+    // ---- in-game updater: the 3DS downloads the .cia from the GitHub release through this server ----
+    if (url.pathname === "/update/file") {
+      let r;
+      try { r = await fetch(UPDATE_URL, { redirect: "follow", headers: { "user-agent": "gilla3ds-server" } }); }
+      catch (e) { return new Response("could not reach GitHub\n", { status: 502 }); }
+      if (!r.ok) { try { await r.body.cancel(); } catch (e) {} return new Response("no .cia in the release yet\n", { status: r.status === 404 ? 404 : 502 }); }
+      const data = await r.arrayBuffer();                         // buffered, so the answer has a Content-Length
+      return new Response(data, { headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });
     }
     if (url.pathname === "/status") {
       let out = "Gilla 3DS game server\n";
