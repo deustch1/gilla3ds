@@ -28,6 +28,19 @@ jobs:
       - name: Build
         run: make
 
+      # Optional: put your own icon file called custom.smdh in the repo (next to source/ and the Makefile).
+      # When it exists, it is put inside the .3dsx, and that is what the CIA converter turns into the icon.
+      - name: Use my own .smdh (only if custom.smdh exists)
+        run: |
+          if [ -f custom.smdh ]; then
+            ELF=$(ls ./*.elf | head -n 1)
+            echo "Using custom.smdh with $ELF"
+            3dsxtool "$ELF" gorilla3ds.3dsx --smdh=custom.smdh
+            cp custom.smdh gorilla3ds.smdh
+          else
+            echo "No custom.smdh in the repo - keeping the normal icon"
+          fi
+
       - name: Upload the .3dsx
         uses: actions/upload-artifact@v4
         with:
