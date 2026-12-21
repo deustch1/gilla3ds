@@ -31,11 +31,16 @@ const QUEUE_MS = 15000;              // countdown once 2 or more players are que
 const INTERMISSION_MS = 8000;
 const ROUND_MS = 75000;
 const END_MS = 5000;
+const ROUNDS_PER_MAP = 5;         // after this many rounds on one map the players in the queue vote again
 const SILENT_MS = 8000;           // a 3DS that sends nothing for this long is dropped
 
 const WAIT = 0, INTER = 1, RUN = 2, END = 3;
 
 const UPDATE_URL = "https://github.com/deustch1/gilla3ds/releases/download/release/gilla3ds.cia";   // the .cia the in-game updater installs
+
+// The newest game version.  Every time you publish a new .cia: upload it to the GitHub release FIRST, then add 1 here
+// (and GAME_VERSION in main.c must already be that number in the build you published).
+const LATEST_VERSION = 7;
 
 const MAX_ROOMS = 8;              // how many separate 6-player rooms exist (8 rooms = 48 players)
 
@@ -65,6 +70,9 @@ export default {
       if (!r.ok) { try { await r.body.cancel(); } catch (e) {} return new Response("no .cia in the release yet\n", { status: r.status === 404 ? 404 : 502 }); }
       const data = await r.arrayBuffer();                         // buffered, so the answer has a Content-Length
       return new Response(data, { headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });
+    }
+    if (url.pathname === "/version") {
+      return new Response(String(LATEST_VERSION) + "\n", { headers: { "content-type": "text/plain" } });
     }
     if (url.pathname === "/status") {
       let out = "Gilla 3DS game server\n";
@@ -99,6 +107,10 @@ export class Room {
     this.phaseEnd = 0;
     this.monsterWon = 0;
     this.seed = 0;
+    this.map = 0;                  // 0 = backrooms, 1 = school
+    this.roundsLeft = 0;           // rounds left on this map (0 = the next round starts with a vote)
+    this.votes = new Array(MAX_PLAYERS).fill(0);   // 0 none, 1 backrooms, 2 school
+    this.sand = 0;                 // players who are in the sandbox (bit per player)
   }
 
   async fetch(request) {
@@ -127,7 +139,7 @@ export class Room {
     server.addEventListener("message", (ev) => this.onMessage(p, ev.data));
     server.addEventListener("close", () => this.drop(p));
     server.addEventListener("error", () => this.drop(p));
-    try { server.send(new Uint8Array([0x57, id, PROTO])); } catch (e) {}   // 'W' = welcome
+    try { server.send(new Uint8Array([0x57, id, PROTO, LATEST_VERSION])); } catch (e) {}   // 'W' = welcome
 
     if (!this.timer) this.timer = setInterval(() => this.tick(), TICK_MS);
     return new Response(null, { status: 101, webSocket: client });
@@ -139,6 +151,8 @@ export class Room {
     this.present &= ~(1 << p.id);
     this.alive &= ~(1 << p.id);
     this.play &= ~(1 << p.id);
+    this.votes[p.id] = 0;
+    this.sand &= ~(1 << p.id);
     try { p.ws.close(1000, "bye"); } catch (e) {}
     if (this.present === 0) {                 // empty room: go back to sleep
       if (this.timer) { clearInterval(this.timer); this.timer = null; }
@@ -157,14 +171,20 @@ export class Room {
         break;
       case 0x47:                                           // 'G' walk into the portal: join / leave the queue (only between rounds)
         if (b.length >= 2 && (this.phase === WAIT || this.phase === END)) {
-          if (b[1]) this.play |= 1 << p.id; else this.play &= ~(1 << p.id);
+          if (b[1]) this.play |= 1 << p.id; else { this.play &= ~(1 << p.id); this.votes[p.id] = 0; }
         }
         break;
+      case 0x53:                                           // 'S' walk into / out of the sandbox (1 / 0)
+        if (b.length >= 2) { if (b[1]) this.sand |= 1 << p.id; else this.sand &= ~(1 << p.id); }
+        break;
+      case 0x4D:                                           // 'M' map vote (1 = backrooms, 2 = school): only queued players, only before a vote round
+        if (b.length >= 2 && this.phase === WAIT && this.roundsLeft <= 0 && ((this.play >> p.id) & 1)) this.votes[p.id] = (b[1] === 2) ? 2 : (b[1] === 1 ? 1 : 0);
+        break;
       case 0x52:                                           // 'R' rip: only the monster, only during a round
-        if (b.length >= 2) this.onRip(p, b[1]);
+        if (b.length >= 2) this.onRip(p, b[1], b.length >= 3 ? (b[2] & 1) : 0);   // b[2] = 1: a hammer smash
         break;
       case 0x48:                                           // 'H' throw: pass it on to the victim
-        if (b.length === 8 && p.id === this.monster && this.phase === RUN) {
+        if (b.length === 8 && b[1] < MAX_PLAYERS && ((p.id === this.monster && this.phase === RUN) || this.sandbox2(p.id, b[1]))) {
           const v = this.slots[b[1]];
           if (v && v !== p) { try { v.ws.send(b); } catch (e) {} }
         }
@@ -173,9 +193,9 @@ export class Room {
         if (b.length <= 8) { try { p.ws.send(b); } catch (e) {} }
         break;
       case 0x42: {                                         // 'B' football state: pass it on to everybody else
-        if (b.length !== 15 || b[1] > 1) break;
+        if (b.length !== 15 || b[1] > 13) break;
         const now = Date.now();
-        if (!p.lastBall) p.lastBall = [0, 0];
+        if (!p.lastBall) p.lastBall = new Array(16).fill(0);
         if (now - p.lastBall[b[1]] < 30) break;            // at most ~30 updates a second per ball
         p.lastBall[b[1]] = now;
         const out = new Uint8Array(16);                    // 'B' sender id flags pos(6) vel(6)
@@ -200,17 +220,33 @@ export class Room {
     }
   }
 
-  onRip(p, victim) {
-    if (p.id !== this.monster || this.phase !== RUN) return;
+  sandbox2(a, b) { return ((this.sand >> a) & 1) === 1 && ((this.sand >> b) & 1) === 1; }   // both of them are in the sandbox
+
+  onRip(p, victim, kind) {
     if (victim >= MAX_PLAYERS || victim === p.id) return;
-    if (!this.slots[victim] || !((this.alive >> victim) & 1)) return;
-    this.alive &= ~(1 << victim);
-    const msg = new Uint8Array([0x52, victim, p.id]);
+    if (this.sandbox2(p.id, victim)) {                    // the sandbox has no rounds: anybody can rip anybody there
+      if (!this.slots[victim]) return;
+    } else {
+      if (p.id !== this.monster || this.phase !== RUN) return;
+      if (!this.slots[victim] || !((this.alive >> victim) & 1)) return;
+      this.alive &= ~(1 << victim);
+    }
+    const msg = new Uint8Array([0x52, victim, p.id, kind ? 1 : 0]);
     for (const s of this.slots) if (s && s !== p) { try { s.ws.send(msg); } catch (e) {} }
   }
 
   // ---- the round clock ------------------------------------------------------
-  startRound(now) {
+  startRound(now, redraw) {
+    if (!redraw) {
+      if (this.roundsLeft <= 0) {                // time for a new map: count the votes (a tie or no votes = random)
+        let c1 = 0, c2 = 0;
+        for (let i = 0; i < MAX_PLAYERS; i++) if ((this.play >> i) & 1) { if (this.votes[i] === 1) c1++; else if (this.votes[i] === 2) c2++; }
+        this.map = c1 > c2 ? 0 : (c2 > c1 ? 1 : Math.floor(Math.random() * 2));
+        this.roundsLeft = ROUNDS_PER_MAP;
+        this.votes.fill(0);
+      }
+      this.roundsLeft--;
+    }
     const ids = [];
     for (let i = 0; i < MAX_PLAYERS; i++) if ((this.play >> i) & 1) ids.push(i);
     this.round = (this.round + 1) & 0xffff;
@@ -248,7 +284,7 @@ export class Room {
         break;
       case INTER:
         if (n < MIN_PLAYERS) this.toWait();
-        else if (!((this.play >> this.monster) & 1)) this.startRound(now);   // the monster left: draw again
+        else if (!((this.play >> this.monster) & 1)) this.startRound(now, true);   // the monster left: draw again (same round, same map)
         else if (now >= this.phaseEnd) { this.phase = RUN; this.phaseEnd = now + ROUND_MS; }
         break;
       case RUN: {
@@ -262,7 +298,7 @@ export class Room {
       case END:
         if (now >= this.phaseEnd) {                                          // stay in the game: the next round starts right away
           this.play &= this.present;                                        // (people who left are dropped, everybody else stays queued)
-          if (popcount(this.play) >= MIN_PLAYERS) this.startRound(now);
+          if (popcount(this.play) >= MIN_PLAYERS) { if (this.roundsLeft <= 0) this.toWait(); else this.startRound(now); }   // after 5 rounds: back to the hangout for a vote
           else this.toWait();                                               // fewer than 2 left: back to the hangout until more join
         }
         break;
@@ -281,7 +317,7 @@ export class Room {
     let count = 0;
     for (const s of this.slots) if (s && s.pose) count++;
     const left = this.phaseEnd ? Math.max(0, Math.min(65535, Math.ceil((this.phaseEnd - now) / 100))) : 0;
-    const msg = new Uint8Array(13 + count * (1 + POSE_LEN));
+    const msg = new Uint8Array(13 + count * (1 + POSE_LEN) + 5);
     msg[0] = 0x54;                                // 'T'
     msg[1] = this.phase;
     msg[2] = this.round & 255;
@@ -299,6 +335,13 @@ export class Room {
     for (const s of this.slots) {
       if (s && s.pose) { msg[off++] = s.id; msg.set(s.pose, off); off += POSE_LEN; }
     }
+    let v1 = 0, v2 = 0;
+    for (let i = 0; i < MAX_PLAYERS; i++) { if (this.votes[i] === 1) v1++; else if (this.votes[i] === 2) v2++; }
+    msg[off++] = 0x58;                            // 'X' extra: map, voting?, rounds left, votes
+    msg[off++] = (this.map & 1) | ((this.phase === WAIT && this.roundsLeft <= 0) ? 2 : 0) | (Math.max(0, Math.min(7, this.roundsLeft)) << 2);
+    msg[off++] = v1;
+    msg[off++] = v2;
+    msg[off++] = this.sand;                       // who is in the sandbox
     for (const s of this.slots) if (s) { try { s.ws.send(msg); } catch (e) {} }
   }
 }
