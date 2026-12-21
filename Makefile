@@ -60,12 +60,19 @@ $(TARGET).elf: $(OBJS)
 	@echo linking $@
 	$(CC) $(LDFLAGS) $(OBJS) $(LIBPATHS) $(LIBS) -o $@
 
-# Optional icon/title file (ignored if smdhtool or the default icon is missing)
+# Icon / title file.  Want your own icon?  Put a finished icon file called custom.smdh in the repo, next to this Makefile:
+# it is used as it is.  Without it a default one is made (ignored if smdhtool or the default icon is missing).
+ifneq ($(wildcard custom.smdh),)
+SMDH := custom.smdh
+else
+SMDH := $(TARGET).smdh
+endif
+
 $(TARGET).smdh:
 	-smdhtool --create "GILLA 3DS" "GILLA VR port for the Nintendo 3DS" "Homebrew" $(CTRULIB)/default_icon.png $@
 
-$(TARGET).3dsx: $(TARGET).elf $(TARGET).smdh
-	3dsxtool $< $@ $(if $(wildcard $(TARGET).smdh),--smdh=$(TARGET).smdh,)
+$(TARGET).3dsx: $(TARGET).elf $(SMDH)
+	3dsxtool $< $@ $(if $(wildcard $(SMDH)),--smdh=$(SMDH),)
 	@echo built $@
 
 clean:
