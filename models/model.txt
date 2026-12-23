@@ -1,1 +1,3 @@
 armcut=0.35
+armcut=0.35
+armcut=0.35
