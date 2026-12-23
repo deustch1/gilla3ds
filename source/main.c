@@ -488,6 +488,7 @@ static int  g_scene = SC_MENU;
 static char g_menuNote[80] = "";             /* a message shown on the start menu */
 static char g_playerName[16] = "";           /* the name you chose: it floats above your head for everybody online (max 12 letters) */
 static bool g_paused = false;                /* the pause menu is open (in a game, online or offline) */
+static bool g_friendsOpen = false;           /* the FRIENDS screen (from the pause menu) */
 static bool g_infoOpen = false;              /* the NETWORK INFO screen is open (menu, connect screen or pause menu) */
 static bool g_hideUI = false;                /* the HIDE UI button: no text / menus on either screen */
 static bool g_quit = false;                  /* the pause menu asked to leave the whole game */
@@ -2961,7 +2962,7 @@ static int random_node(void)       /* walkable, reachable, not on a ramp */
  * ------------------------------------------------------------------------- */
 typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 
-/* your own full models: tools/model2h.py cuts models/player.glb and models/monster2.glb into parts and makes this file
+/* your own full models: tools/model2h.py cuts models/player.glb, monster1.glb and monster2.glb into parts and makes this file
  * on GitHub.  With it, no part of the original gorilla is drawn. */
 #if defined(__has_include)
 #  if __has_include("models_gen.h")
@@ -2973,8 +2974,11 @@ typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 #endif
 #if !MDL_ON
 #  define MDL_VERTS 1
-static const int   k_mdlFirst[2][9], k_mdlCount[2][9];
-static const float k_mdlC[2][9][3], k_mdlSh[2][2][3], k_mdlHeadH[2];
+#  define MDL_HAS1 0
+#  define MDL_HAS2 0
+static const int   k_mdlFirst[3][9], k_mdlCount[3][9], k_mdlFur[3][9];
+static const float k_mdlC[3][9][3], k_mdlSh[3][2][3], k_mdlArm[3][2][2], k_mdlHeadH[3], k_mdlTop[3], k_mdlFront[3];
+static const float k_mdlFace[3][3][3], k_mdlFaceSize[3][2];
 static const Vertex k_mdlVerts[1];
 #endif
 enum { MP_HEAD, MP_CHEST, MP_BELLY, MP_UP0, MP_FORE0, MP_HAND0, MP_UP1, MP_FORE1, MP_HAND1 };
@@ -3252,6 +3256,7 @@ typedef struct {
 	int   skin;
 	int   mform;                  /* monster form: 0 normal, 1 = the Gilla Pass VOID GORILLA (looks only) */
 	int   hat, face;              /* cosmetics worn (0 = none)                  */
+	float talk;                   /* how loud they are talking right now: 0 quiet .. 1 yelling */
 	int   holder;                 /* monster actor holding me, or -1             */
 	float tear, tearBase;         /* rip progress 0..1, closest hand spacing seen */
 	float stretch;                /* body stretch while it is pulled apart between two hands (1 = normal) */
@@ -3723,7 +3728,8 @@ static int count_runners(void)
 	return n;
 }
 
-static int g_goreForm = 0;          /* model of the person being torn apart: 1 = void gorilla */
+static int g_goreForm = 0;          /* model of the person being torn apart: 0 player, 1 monster1, 2 void gorilla */
+static int mdl_char(const Actor *a) { return a->mform ? 2 : (a->monster ? 1 : 0); }   /* which model file somebody wears */
 
 static void spawn_gib(V3 p, V3 v, float r, int skin, int shape)
 {
@@ -4598,7 +4604,7 @@ static void arm_off(int vi, int s, V3 at, V3 away)
 	if (s < 0 || s > 1 || v->armOff[s]) return;
 	v->armOff[s] = true;
 	v->bleed = 8.0f;
-	g_goreForm = v->mform;
+	g_goreForm = mdl_char(v);
 	V3 sh = shoulder_pos(v, s);
 	spawn_gib(at, v3((frand01() - 0.5f) * 3.0f + away.x * 2.0f, 2.0f + frand01() * 2.5f, (frand01() - 0.5f) * 3.0f + away.z * 2.0f), 0.10f, v->skin, 1);
 	for (int i = 0; i < 18; i++) {
@@ -4715,7 +4721,7 @@ static bool rip_head_split(int vi, int by, V3 away)
 	V3 hint = v3sub(m->pos, v->pos);
 	hint.y = 0.0f;
 	hint = (v3len(hint) > 0.05f) ? v3norm(hint) : yaw_rot(v3(0, 0, -1), v->yaw);
-	g_goreForm = v->mform;
+	g_goreForm = mdl_char(v);
 	Half *hd = spawn_half(v3add(hHead, v3mul(u, 0.04f)), u, hint, v->skin, 2, by, hh);
 	hd->hat = v->hat;
 	hd->face = v->face;
@@ -4735,7 +4741,7 @@ static void rip_actor(int vi, int by, V3 away)
 {
 	Actor *v = &g_act[vi];
 	if (!v->alive) return;
-	g_goreForm = v->mform;
+	g_goreForm = mdl_char(v);
 	sfx_play(SFX_SPLAT, vi == 0 ? NULL : &v->pos, 1.0f, 0.95f + 0.10f * frand01());
 	if (!rip_head_split(vi, by, away)) { /* the body tears in two: each half stays in one of the monster's hands for a moment */
 		const Actor *m = &g_act[by];
@@ -4794,7 +4800,7 @@ static void smash_actor(int vi, int by, V3 dir)
 {
 	Actor *v = &g_act[vi];
 	if (!v->alive) return;
-	g_goreForm = v->mform;
+	g_goreForm = mdl_char(v);
 	V3 c = v->pos;
 	V3 away = v3(dir.x, 0.0f, dir.z);
 	away = (v3len(away) > 0.05f) ? v3norm(away) : v3(0, 0, 1);
@@ -5792,6 +5798,8 @@ static struct {
 	float holdGrace;            /* ignore "you are held" for a moment after a throw */
 	float armIgnore;            /* ignore "arm ripped off" news in other players' poses for a moment after a round starts */
 	float sendT, pingT, nameT;
+	bool  nameDone;             /* the server has answered our name / console check */
+	u8    rel[8];               /* per server id: 0 nobody, 1 you asked, 2 they asked, 3 friends, 4 can't (old game) */
 	int   ping;                 /* ms                                             */
 	u64   pingSentAt;
 	u16   pingSeq;
@@ -6068,15 +6076,28 @@ static void name_clean(char *dst, size_t cap, const char *src, int n)
 	dst[o] = 0;
 }
 
+/* this console's secret number.  Only the server sees it; it is what a username belongs to */
+static u64 g_devId = 0;
+static void dev_id_load(void)
+{
+	if (R_FAILED(cfguInit())) return;
+	u64 h = 0;
+	if (R_SUCCEEDED(CFGU_GenHashConsoleUnique(0x3D5A1, &h))) g_devId = h;
+	cfguExit();
+}
+static void name_save(void);
+
+/* 'N' console(8 bytes) name... : "this is my console and the name I want" */
 static void net_send_name(void)
 {
-	if (!g_playerName[0]) return;
-	u8 m[5 + 16];
-	m[0] = 'V'; m[1] = 0; m[2] = 0; m[3] = 0; m[4] = 0xFF;
+	if (!g_devId) return;
+	u8 m[9 + 16];
+	m[0] = 'N';
+	for (int i = 0; i < 8; i++) m[1 + i] = (u8)(g_devId >> (8 * i));
 	int n = (int)strlen(g_playerName);
 	if (n > 12) n = 12;
-	memcpy(m + 5, g_playerName, (size_t)n);
-	nt_send_event(m, 5 + n);
+	memcpy(m + 9, g_playerName, (size_t)n);
+	nt_send_event(m, 9 + n);
 }
 
 static void net_name_recv(int id, const u8 *d, int n)
@@ -6229,6 +6250,8 @@ static void net_send_my_pose(void)
 #define VC_SPK            (NUM_ACTORS - 1)
 #define VC_PREBUF         2             /* packets collected before a voice starts playing (smoothness) */
 #define VC_GAIN           2.0f          /* software volume boost for the (quiet) 3DS microphone         */
+#define VC_FACE_QUIET     150.0f        /* talking face: this loudness or less = closed                 */
+#define VC_FACE_YELL      5000.0f       /* ... this loudness = biggest eyes and mouth (lower = easier)  */
 #define VC_VAD_MIN        120.0f        /* quietest sound that counts as talking (raised by room noise) */
 #define VC_HANG           10            /* keep sending this many packets after you stop talking        */
 #define VC_NEAR           5.0f          /* closer than this (metres): full volume                       */
@@ -6279,6 +6302,7 @@ typedef struct {
 	bool  buffering;             /* collecting packets before playing                */
 	float lastRx, talkT;         /* when the last packet came in (game seconds)      */
 	float mixL, mixR;            /* current left / right loudness                    */
+	float lvl[VC_RING], last;    /* loudness of each waiting packet / of the newest  */
 } VcSpk;
 
 static struct {
@@ -6443,20 +6467,28 @@ static void voice_capture(void)
 /* a voice packet from another player.  p = seq, predictor (2 bytes), step index, then the 4-bit samples */
 static void voice_receive(int slot, const u8 *p, int len)
 {
-	if (!g_vc.outOK || slot < 1 || slot > VC_SPK || len < 5) return;
+	if (slot < 1 || slot > VC_SPK || len < 5) return;
 	VcSpk *sp = &g_vc.spk[slot - 1];
 	int dl = len - 4;
 	if (dl > VC_FRAME / 2) dl = VC_FRAME / 2;
+	s16 pcm[VC_FRAME];
+	int pred = (int)(s16)(u16)(p[1] | (p[2] << 8));
+	int idx = clampi(p[3], 0, 88);
+	float sum = 0.0f;
+	for (int i = 0; i < dl; i++) {
+		pcm[2 * i]     = ima_dec(&pred, &idx, p[4 + i] & 15);
+		pcm[2 * i + 1] = ima_dec(&pred, &idx, p[4 + i] >> 4);
+		sum += fabsf((float)pcm[2 * i]) + fabsf((float)pcm[2 * i + 1]);
+	}
+	sp->last = dl > 0 ? sum / (float)(dl * 2) : 0.0f;
+	sp->talkT = g_time;                       /* (their mouth moves even if this 3DS can't play sound) */
+	if (!g_vc.outOK) return;
 	int w = sp->next;
 	ndspWaveBuf *wb = &sp->wb[w];
 	if (wb->status == NDSP_WBUF_QUEUED || wb->status == NDSP_WBUF_PLAYING) return;   /* too many waiting: drop this one */
 	s16 *dst = g_vc.mem + ((slot - 1) * VC_RING + w) * VC_FRAME;
-	int pred = (int)(s16)(u16)(p[1] | (p[2] << 8));
-	int idx = clampi(p[3], 0, 88);
-	for (int i = 0; i < dl; i++) {
-		dst[2 * i]     = ima_dec(&pred, &idx, p[4 + i] & 15);
-		dst[2 * i + 1] = ima_dec(&pred, &idx, p[4 + i] >> 4);
-	}
+	memcpy(dst, pcm, (size_t)(dl * 2) * sizeof(s16));
+	sp->lvl[w] = sp->last;
 	wb->data_pcm16 = dst;
 	wb->nsamples = (u32)(dl * 2);
 	wb->looping = false;
@@ -6465,7 +6497,6 @@ static void voice_receive(int slot, const u8 *p, int len)
 	ndspChnWaveBufAdd(slot - 1, wb);
 	sp->next = (w + 1) % VC_RING;
 	sp->lastRx = g_time;
-	sp->talkT = g_time;
 }
 
 /* every frame: voices from far away are quieter, voices to your left / right come from that side,
@@ -6506,6 +6537,25 @@ static void voice_out_update(void)
 	}
 }
 
+/* how wide everybody's eyes and mouth are: yours from your mic, the others from the sound that is playing right now */
+static void voice_faces(void)
+{
+	for (int e = 0; e < NUM_ACTORS; e++) {
+		float lvl = 0.0f;
+		if (e == 0) {
+			if (g_vc.micRun && g_vc.sending) lvl = g_vc.level;
+		} else {
+			const VcSpk *sp = &g_vc.spk[e - 1];
+			if (g_vc.outOK) {
+				for (int w = 0; w < VC_RING; w++)
+					if (sp->wb[w].status == NDSP_WBUF_PLAYING) lvl = sp->lvl[w];
+			} else if (g_time - sp->talkT < 0.12f) lvl = sp->last;
+		}
+		const float t = clampf((lvl - VC_FACE_QUIET) / (VC_FACE_YELL - VC_FACE_QUIET), 0.0f, 1.0f);
+		g_act[e].talk += (t - g_act[e].talk) * (t > g_act[e].talk ? 0.6f : 0.25f);   /* opens fast, closes softer */
+	}
+}
+
 /* once per rendered frame while online */
 static void voice_frame(void)
 {
@@ -6515,6 +6565,7 @@ static void voice_frame(void)
 		if (g_vc.micRun) voice_capture();
 	}
 	if (g_vc.outOK) voice_out_update();
+	voice_faces();
 }
 
 /* the server's world snapshot: players present, round clock, who is the monster, who is alive, poses */
@@ -6616,6 +6667,23 @@ static void net_handle(const u8 *m, int len)
 		if (len >= 4) {
 			g_net.latest = m[3];
 			if (g_net.latest > GAME_VERSION) set_msg("NEW UPDATE AVAILABLE - PAUSE > UPDATE", 300);
+		}
+		break;
+	case 'n':                                          /* the server's answer: 0 ok, 1 taken, 2 not allowed, 3 try again.  Then the name that is yours */
+		if (len >= 2 && m[1] != 3) {
+			g_net.nameDone = true;
+			name_clean(g_playerName, sizeof(g_playerName), (const char *)m + 2, len - 2);
+			name_save();
+			if (m[1] == 1) set_msg("NAME TAKEN - PICK ANOTHER", 300);
+			else if (m[1] == 2) set_msg("NAME NOT ALLOWED - PICK ANOTHER", 300);
+		}
+		break;
+	case 'a':                                          /* who is your friend: one byte per server id */
+		if (len >= 1 + NUM_ACTORS) {
+			for (int i = 0; i < NUM_ACTORS; i++) {
+				if (m[1 + i] == 2 && g_net.rel[i] != 2) set_msg("FRIEND REQUEST - PAUSE > FRIENDS", 240);
+				g_net.rel[i] = m[1 + i];
+			}
 		}
 		break;
 	case 'F':
@@ -6732,7 +6800,7 @@ static void net_frame(float dt)
 	if (g_net.holdGrace > 0.0f) g_net.holdGrace -= dt;
 	if (g_net.armIgnore > 0.0f) g_net.armIgnore -= dt;
 	g_net.nameT -= dt;
-	if (g_net.nameT <= 0.0f) { g_net.nameT = 2.5f; net_send_name(); }       /* new players learn your name within a few seconds */
+	if (!g_net.nameDone && g_net.nameT <= 0.0f) { g_net.nameT = 3.0f; net_send_name(); }       /* ask until the server answers */
 	g_net.sendT -= dt;
 	if (g_net.sendT <= 0.0f) { g_net.sendT = 1.0f / 15.0f; net_send_my_pose(); net_send_balls(); }
 	if (g_zone == 1 && g_act[0].alive) {                         /* the portal to the monster game */
@@ -7327,7 +7395,7 @@ static const UiItem k_pages[UI_NPAGES][5] = {
 	  { UK_TOGGLE, "LOOK Y AXIS", ID_INVY, 0 }, { UK_TOGGLE, "D-PAD TURN", ID_DPAD, 0 }, { UK_NONE, "", 0, 0 } },
 	{ { UK_TOGGLE, "CONTROLS", ID_SCHEME, 0 }, { UK_TOGGLE, "ARM MODE", ID_AUTORESET, 1 },
 	  { UK_TOGGLE, "STICKS", ID_SWAP, 0 }, { UK_TOGGLE, "CONSOLE", ID_CONSOLE, 0 }, { UK_NONE, "", 0, 0 } },
-	{ { UK_TOGGLE, "FIELD OF VIEW", ID_FOV, 0 }, { UK_TOGGLE, "HAND FUR", ID_FUR, 0 },
+	{ { UK_TOGGLE, "FIELD OF VIEW", ID_FOV, 0 }, { UK_TOGGLE, "FUR COLOR", ID_FUR, 0 },
 	  { UK_BUTTON, "GYRO SETUP", ID_CALIB, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 } },
 	{ { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 }, { UK_NONE, "", 0, 0 } }
 };
@@ -7388,7 +7456,7 @@ static void ui_value(int id, char *out, size_t n)
 	case ID_SWAP:     snprintf(out, n, "%s", g_set.stickSwap ? "SWAPPED" : "NORMAL"); break;
 	case ID_DPAD:     snprintf(out, n, "%s", g_set.dpadMode == DPAD_SMOOTH ? "SMOOTH" : (g_set.dpadMode == DPAD_SNAP45 ? "SNAP 45" : "SNAP 90")); break;
 	case ID_FOV:      snprintf(out, n, "%s", g_set.fovMode == FOV_NORMAL ? "75 NORMAL" : (g_set.fovMode == FOV_WIDE ? "95 WIDE" : "DYNAMIC")); break;
-	case ID_FUR:      snprintf(out, n, "%s", k_furNames[g_set.furSkin]); break;
+	case ID_FUR:      snprintf(out, n, "%s", (MDL_ON && g_set.furSkin == 0) ? "ORIGINAL" : k_furNames[g_set.furSkin]); break;
 	case ID_CONSOLE:  snprintf(out, n, "%s", g_set.console == CONSOLE_AUTO ? (g_hwOld ? "AUTO: OLD" : "AUTO: NEW")
 	                                       : (g_set.console == CONSOLE_OLD ? "OLD 3DS" : "NEW 3DS")); break;
 	case ID_MOVE:     snprintf(out, n, "%s", g_set.moveStyle == MOVE_ARMS ? "ARM PUSH" : (g_set.moveStyle == MOVE_STICKS ? "STICK WALK" : "D-PAD WALK")); break;
@@ -7787,7 +7855,8 @@ static void name_edit(void)
 	if (b != SWKBD_BUTTON_NONE && b != SWKBD_BUTTON_LEFT) {
 		name_clean(g_playerName, sizeof(g_playerName), buf, (int)strlen(buf));
 		name_save();
-		g_net.nameT = 0.0f;                                   /* tell everybody right away */
+		g_net.nameT = 0.0f;
+		g_net.nameDone = false;                               /* ask the server for this name right away */
 	}
 }
 
@@ -7844,7 +7913,7 @@ static void return_to_menu(const char *note)
 	g_phase = PH_INTERMISSION;
 	g_msgTimer = 0;
 	g_scene = SC_MENU;
-	g_paused = false; g_infoOpen = false; g_passOpen = false; g_menuOpen = false; g_hideUI = false; g_touchOwner = 0; g_shopOpen = false; grab_clear();
+	g_paused = false; g_infoOpen = false; g_passOpen = false; g_friendsOpen = false; g_menuOpen = false; g_hideUI = false; g_touchOwner = 0; g_shopOpen = false; grab_clear();
 	snprintf(g_menuNote, sizeof(g_menuNote), "%s", note ? note : "");
 }
 
@@ -8151,10 +8220,71 @@ static void up_ui_build(void)
 }
 
 static void pass_frame(u32 down);
-enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN, PA_NAME, PA_PASS, PA_UPDATE, PA_CODE };
+enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN, PA_NAME, PA_PASS, PA_UPDATE, PA_CODE, PA_FRIENDS };
 #define PAUSE_Y0    42
-#define PAUSE_STEP  21
-#define PAUSE_H     19
+#define PAUSE_STEP  19
+#define PAUSE_H     17
+
+/* ---- FRIENDS screen (pause menu): everybody in your room, with a button to add / accept / remove ---- */
+static int g_friendSel = 0, g_friendRemove = -1;
+
+static int friend_rows(int *slots)
+{
+	int n = 0;
+	for (int e = 1; e < NUM_ACTORS; e++) if (g_nr[e].used) slots[n++] = e;
+	return n;
+}
+
+static void friends_frame(u32 down)
+{
+	touchPosition tp;
+	tp.px = 0; tp.py = 0;
+	bool tap = (down & KEY_TOUCH) != 0;
+	if (tap) hidTouchRead(&tp);
+	if ((down & KEY_B) || (tap && hit(tp.px, tp.py, 222, 4, 92, 26))) { g_friendsOpen = false; return; }
+	int slots[NUM_ACTORS], n = friend_rows(slots), pick = -1;
+	if (!n) return;
+	if (g_friendSel >= n) g_friendSel = 0;
+	if (down & KEY_DUP)   { g_friendSel = (g_friendSel + n - 1) % n; g_friendRemove = -1; }
+	if (down & KEY_DDOWN) { g_friendSel = (g_friendSel + 1) % n; g_friendRemove = -1; }
+	if (down & KEY_A) pick = g_friendSel;
+	if (tap) for (int i = 0; i < n; i++) if (hit(tp.px, tp.py, 6, 42 + 34 * i, 308, 30)) { pick = i; g_friendSel = i; }
+	if (pick < 0) return;
+	const int id = g_nr[slots[pick]].id & 7, rel = g_net.rel[id];
+	if (rel == 4) return;
+	int add = 1;
+	if (rel == 3) {                                       /* removing a friend needs a second press */
+		if (g_friendRemove != id) { g_friendRemove = id; return; }
+		add = 0;
+	} else if (rel == 1) add = 0;                         /* press again = take the request back */
+	g_friendRemove = -1;
+	u8 m[3] = { 'A', (u8)id, (u8)add };
+	nt_send_event(m, 3);
+}
+
+static void friends_ui_build(VBuf *b)
+{
+	vb_rect(b, 0, 0, 320, 34, C_HDR);
+	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
+	vb_text(b, 8, 10, 2, "FRIENDS", C_YELLOW);
+	menu_btn(b, 222, 6, 92, 22, "BACK", 2, false);
+	int slots[NUM_ACTORS], n = friend_rows(slots);
+	if (!n) vb_text_c(b, 160, 100, 1, "NOBODY ELSE IS IN YOUR ROOM RIGHT NOW", C_GREY, false);
+	for (int i = 0; i < n; i++) {
+		const NetRemote *r = &g_nr[slots[i]];
+		const int id = r->id & 7, rel = g_net.rel[id];
+		const float y = 42.0f + 34.0f * (float)i;
+		char nm[24];
+		if (r->name[0]) snprintf(nm, sizeof(nm), "%s", r->name);
+		else snprintf(nm, sizeof(nm), "PLAYER %d", r->id + 1);
+		const char *what = rel == 3 ? (g_friendRemove == id ? "AGAIN = REMOVE" : "FRIENDS") : rel == 2 ? "ACCEPT" : rel == 1 ? "REQUEST SENT" : rel == 4 ? "OLD GAME" : "ADD FRIEND";
+		if (i == g_friendSel) vb_rect(b, 4, y - 2, 312, 34, C_YELLOW);
+		vb_rect(b, 6, y, 308, 30, C_PANEL);
+		vb_text(b, 12, y + 7, 2, nm, rel == 3 ? C_GREEN : C_CREAM);
+		vb_text(b, 308.0f - (float)text_w(what, 1), y + 11, 1, what, rel == 2 ? C_GREEN : C_GREY);
+	}
+	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B: BACK", C_GREY);
+}
 
 static int pause_items(int *ids)             /* which rows the pause menu has (NET INFO only makes sense online) */
 {
@@ -8166,6 +8296,7 @@ static int pause_items(int *ids)             /* which rows the pause menu has (N
 	if (g_online) ids[n++] = PA_INFO;
 	if (g_online) ids[n++] = PA_NAME;
 	if (g_online) ids[n++] = PA_CODE;
+	if (g_online) ids[n++] = PA_FRIENDS;
 	ids[n++] = PA_UPDATE;
 	ids[n++] = PA_MENU;
 	ids[n++] = PA_QUIT;
@@ -8175,6 +8306,7 @@ static int pause_items(int *ids)             /* which rows the pause menu has (N
 static void pause_frame(u32 down)
 {
 	if (g_passOpen) { pass_frame(down); return; }
+	if (g_friendsOpen) { friends_frame(down); return; }
 	if (g_infoOpen) { info_frame(down); return; }
 	touchPosition tp;
 	tp.px = 0; tp.py = 0;
@@ -8200,6 +8332,7 @@ static void pause_frame(u32 down)
 	case PA_INFO:   g_infoOpen = true; break;
 	case PA_NAME:   name_edit(); break;
 	case PA_UPDATE: up_open(g_serverHost); break;
+	case PA_FRIENDS: g_friendsOpen = true; g_friendSel = 0; g_friendRemove = -1; break;
 	case PA_CODE:
 		if (code_edit()) { return_to_menu(NULL); menu_begin_online(); }     /* reconnect into that room */
 		break;
@@ -8212,6 +8345,7 @@ static void pause_ui_build(void)
 {
 	VBuf *b = &g_uiB;
 	vb_init(b, g_uiStart, UI_VERTS);
+	if (g_friendsOpen) { friends_ui_build(b); vb_flush(b, g_uiStart); return; }
 	vb_rect(b, 0, 0, 320, 34, C_HDR);
 	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
 	vb_text(b, 8, 10, 2, "PAUSED", C_YELLOW);
@@ -8219,7 +8353,7 @@ static void pause_ui_build(void)
 	int ids[12];
 	int n = pause_items(ids);
 	for (int i = 0; i < n; i++) {
-		const char *lab = (ids[i] == PA_CODE) ? "PRIVATE CODE" : (ids[i] == PA_UPDATE) ? (g_net.latest > GAME_VERSION ? "UPDATE GAME (NEW!)" : "UPDATE GAME") : (ids[i] == PA_PASS) ? "GILLA PASS" : (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_NAME ? "SET NAME" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"))));
+		const char *lab = (ids[i] == PA_FRIENDS) ? "FRIENDS" : (ids[i] == PA_CODE) ? "PRIVATE CODE" : (ids[i] == PA_UPDATE) ? (g_net.latest > GAME_VERSION ? "UPDATE GAME (NEW!)" : "UPDATE GAME") : (ids[i] == PA_PASS) ? "GILLA PASS" : (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_NAME ? "SET NAME" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"))));
 		menu_btn(b, 20, (float)(PAUSE_Y0 + i * PAUSE_STEP), 280, (float)PAUSE_H, lab, 2, i == g_pauseSel);
 	}
 	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B / START: RESUME", C_GREY);
@@ -9185,6 +9319,33 @@ static void draw_cosmetics(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float
 
 /* Head, brow ridge, ears and the painted face.  hc = head centre, r / uh / fh = head axes, sc = stretch, k = size.
  * tier 0 = everything, 1 = no brow, 2 = just the head. */
+/* the talking face, drawn on top of the head.  eyeL / eyeR / mouth = spots on the head (head's own frame),
+ * w / h = half the size of the head.  Nothing is drawn while quiet, so the normal face shows. */
+static void draw_talk(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, float talk,
+                      const float *eyeL, const float *eyeR, const float *mouth, float w, float h)
+{
+	static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	static const float black[4] = { 0.03f, 0.02f, 0.02f, 1.0f };
+	static const float hole[4] = { 0.16f, 0.01f, 0.02f, 1.0f };
+	static const float tongue[4] = { 0.85f, 0.30f, 0.35f, 1.0f };
+	if (talk < 0.04f) return;
+	const float er = w * (0.13f + 0.22f * talk);
+	for (int i = 0; i < 2; i++) {
+		const float *q = i ? eyeR : eyeL;
+		draw_ell(vp, head_pt(hc, r, uh, fh, sc, k, q[0], q[1], q[2]), r, uh, fh,
+		         er * k * sc.x, er * 1.15f * k * sc.y, er * 0.35f * k * sc.z, 1, T_WHITE, white);
+		draw_ell(vp, head_pt(hc, r, uh, fh, sc, k, q[0], q[1], q[2] + er * 0.35f), r, uh, fh,
+		         er * 0.45f * k * sc.x, er * 0.50f * k * sc.y, er * 0.15f * k * sc.z, 2, T_WHITE, black);
+	}
+	const float mw = w * (0.22f + 0.16f * talk), mh = h * (0.03f + 0.40f * talk), md = w * 0.08f;
+	const float my = mouth[1] - mh * 0.45f;               /* the jaw drops as it opens */
+	draw_ell(vp, head_pt(hc, r, uh, fh, sc, k, mouth[0], my, mouth[2]), r, uh, fh,
+	         mw * k * sc.x, mh * k * sc.y, md * k * sc.z, 1, T_WHITE, hole);
+	if (talk > 0.4f)
+		draw_ell(vp, head_pt(hc, r, uh, fh, sc, k, mouth[0], my - mh * 0.5f, mouth[2] + md), r, uh, fh,
+		         mw * 0.6f * k * sc.x, mh * 0.3f * k * sc.y, md * 0.5f * k * sc.z, 2, T_WHITE, tongue);
+}
+
 static bool g_headVoid = false;      /* draw_head: use the VOID GORILLA face */
 
 static float mon_k(const Actor *a) { return a->monster ? (a->mform ? 1.45f : 1.25f) : 1.0f; }    /* the monster is bigger (the void form most) */
@@ -9215,11 +9376,35 @@ static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, i
  *   tier 1 middle : one-piece torso, head + face + ears, box arms
  *   tier 2 far    : torso, head, arms, fists */
 /* ---- your own models ---- */
+static int g_mdlSkin = 0;          /* fur colour of the model being drawn: 0 = the colours in your file */
 static void mdl_part(const M4 *vp, int ch, int part, V3 c, V3 ax, V3 ay, V3 az, const float tint[4])
 {
 	M4 m = m4_basis(ax, ay, az, c);
 	M4 mvp = m4_mul(vp, &m);
-	draw_range(&mvp, T_WHITE, g_mdlStart + k_mdlFirst[ch][part], k_mdlCount[ch][part], tint);
+	const int first = g_mdlStart + k_mdlFirst[ch][part], n = k_mdlCount[ch][part], fur = k_mdlFur[ch][part];
+	if (tint != k_white || g_mdlSkin <= 0) { draw_range(&mvp, T_WHITE, first, n, tint); return; }
+	/* recoloured: draw the grey copy of the fur in the chosen colour, the rest (face, skin) as it is */
+	const int *c = k_furColors[g_mdlSkin % 6];
+	const float ft[4] = { (float)c[0] * (1.15f / 255.0f), (float)c[1] * (1.15f / 255.0f), (float)c[2] * (1.15f / 255.0f), 1.0f };
+	draw_range(&mvp, T_WHITE, first + n, fur, ft);
+	draw_range(&mvp, T_WHITE, first + fur, n - fur, k_white);
+}
+
+/* where the elbow of a model arm goes.  The model's own arm lengths are kept; the arm is only stretched (and then
+ * made thicker to match) when the hand is further away than the model's arm can reach.  hint = which way it bends */
+static V3 mdl_elbow(V3 S, V3 H, V3 hint, float La, float Lf, float *thick)
+{
+	V3 d = v3sub(H, S);
+	const float dist = fmaxf(v3len(d), 1e-4f);
+	const V3 axis = v3mul(d, 1.0f / dist);
+	const float ratio = fmaxf(1.0f, dist / fmaxf(La + Lf, 0.05f));
+	const float a = La * ratio, b = Lf * ratio;
+	const float x = clampf((a * a - b * b + dist * dist) / (2.0f * dist), -a, a);
+	V3 p = v3sub(hint, S);
+	p = v3sub(p, v3mul(axis, v3dot(p, axis)));
+	if (v3len(p) < 0.01f) p = v3sub(v3(0, -1, 0), v3mul(axis, -axis.y));
+	*thick = fminf(1.7f, powf(ratio, 0.7f));
+	return v3add(S, v3add(v3mul(axis, x), v3mul(v3norm(p), sqrtf(fmaxf(a * a - x * x, 0.0f)))));
 }
 
 /* axes for an arm piece that points along z.  up / fwd = the body's axes */
@@ -9259,13 +9444,19 @@ static void mdl_actor(const M4 *vp, int e, bool overlay)
 {
 	const Actor *a = &g_act[e];
 	const bool self = (e == 0) && !g_mirror;
-	const int ch = a->mform ? 1 : 0;
+	const int ch = mdl_char(a);
+	const bool own = (ch == 1 && MDL_HAS1) || (ch == 2 && MDL_HAS2);      /* has its own monster model: no red paint */
 	const float k = mon_k(a), kb = self ? 1.0f : k;
 	const float lift = 0.38f * (kb - 1.0f);                 /* a bigger monster must not stand in the floor */
 	const int tier = self ? 0 : lod_at(a->pos, 0);
 	Pose pz;
 	actor_pose(a, e, &pz);
-	const bool red = a->monster || a->holder >= 0;
+	g_mdlSkin = (ch == 2) ? 0 : a->skin;
+	if (self) {                                             /* lower / pull back your own body so it stays out of the camera */
+		pz.org = v3add(pz.org, v3mul(pz.up, fminf(0.0f, -0.12f - k_mdlTop[ch])));
+		pz.org = v3add(pz.org, v3mul(pz.f, fminf(0.0f, 0.08f - k_mdlFront[ch])));
+	}
+	const bool red = a->holder >= 0 || (a->monster && !own);
 	const float rt[4] = { a->monster ? (a->mform ? 0.55f : 1.0f) : 0.85f, a->monster ? 0.10f : 0.0f,
 	                      a->monster && a->mform ? 0.95f : 0.05f, a->monster ? 0.38f : 0.25f + 0.5f * a->tear };
 
@@ -9285,6 +9476,8 @@ static void mdl_actor(const M4 *vp, int e, bool overlay)
 		const V3 hx = v3mul(pz.r, hsc.x * kb), hy = v3mul(uh, hsc.y * kb), hz = v3mul(fh, hsc.z * kb);
 		if (!overlay) {
 			mdl_part(vp, ch, MP_HEAD, hc, hx, hy, hz, k_white);
+			draw_talk(vp, hc, pz.r, uh, fh, hsc, kb, a->talk, k_mdlFace[ch][0], k_mdlFace[ch][1], k_mdlFace[ch][2],
+			          k_mdlFaceSize[ch][0], k_mdlFaceSize[ch][1]);
 			if (a->hat || a->face)
 				draw_cosmetics(vp, hc, pz.r, uh, fh, hsc, kb * k_mdlHeadH[ch] / 0.155f, tier, a->hat, a->face);
 		} else {
@@ -9297,7 +9490,10 @@ static void mdl_actor(const M4 *vp, int e, bool overlay)
 	}
 	for (int h = 0; h < 2; h++) {
 		const V3 S = mdl_body_pt(&pz, k_mdlSh[ch][h], kb, lift);
-		const V3 E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
+		const V3 H = v3add(a->hand[h].H, pz.arm[h]);
+		float thick;
+		const V3 E = mdl_elbow(S, H, v3add(a->hand[h].elbow, pz.arm[h]), k_mdlArm[ch][h][0] * k, k_mdlArm[ch][h][1] * k, &thick);
+		const float tk = k * thick;
 		const int up = MP_UP0 + 3 * h, fore = MP_FORE0 + 3 * h, hand = MP_HAND0 + 3 * h;
 		if (a->armOff[h]) {                                 /* ripped off: a bloody stump */
 			static const float stump[4] = { 0.70f, 0.04f, 0.05f, 1.0f };
@@ -9306,18 +9502,19 @@ static void mdl_actor(const M4 *vp, int e, bool overlay)
 		}
 		const float fist = (a->hand[h].grabbed ? 0.85f : 1.0f) * k;
 		if (!overlay) {
-			mdl_limb(vp, ch, up, S, E, pz.up, pz.f, k, k_white);
-			mdl_limb(vp, ch, fore, E, H, pz.up, pz.f, k, k_white);
+			mdl_limb(vp, ch, up, S, E, pz.up, pz.f, tk, k_white);
+			mdl_limb(vp, ch, fore, E, H, pz.up, pz.f, tk, k_white);
 			mdl_hand(vp, ch, hand, H, E, pz.up, pz.f, fist, k_white);
 			if (h == 1 && has_hammer(a)) draw_hammer(vp, a, pz.arm[h]);
 			continue;
 		}
 		if (a->gore > 0.0f) {
 			const float bt[4] = { 0.50f, 0.02f, 0.03f, clampf(a->gore / 3.0f, 0.0f, 1.0f) * 0.75f };
-			mdl_limb(vp, ch, fore, E, H, pz.up, pz.f, k, bt);
+			mdl_limb(vp, ch, fore, E, H, pz.up, pz.f, tk, bt);
 			mdl_hand(vp, ch, hand, H, E, pz.up, pz.f, fist, bt);
 		}
-		const int st = hand_vstate(a, e, h);
+		int st = hand_vstate(a, e, h);
+		if (st == 3 && own && a->hand[h].held < 0) st = 0;
 		if (st) mdl_hand(vp, ch, hand, H, E, pz.up, pz.f, fist, k_state[st]);
 	}
 }
@@ -9328,6 +9525,7 @@ static void mdl_half(const M4 *vp, const Half *h, V3 r, V3 up, V3 f, float sc)
 	static const float wound[4] = { 0.62f, 0.03f, 0.05f, 1.0f };
 	static const float meat[4] = { 0.88f, 0.14f, 0.12f, 1.0f };
 	const int ch = h->form;
+	g_mdlSkin = (ch == 2) ? 0 : h->skin;
 	const V3 x = v3mul(r, sc), y = v3mul(up, sc), z = v3mul(f, sc);
 	const float *cc = k_mdlC[ch][MP_CHEST], *cb = k_mdlC[ch][MP_BELLY], *chd = k_mdlC[ch][MP_HEAD];
 	const float half = fmaxf(0.06f, 0.5f * (cc[1] - cb[1])) * sc;       /* half the height of one torso piece */
@@ -9353,8 +9551,8 @@ static void mdl_half(const M4 *vp, const Half *h, V3 r, V3 up, V3 f, float sc)
 			if ((h->armsOff >> s) & 1) continue;
 			const float side = s ? 1.0f : -1.0f;
 			V3 S = v3add(h->p, v3add(v3mul(r, k_mdlSh[ch][s][0] * sc), v3mul(up, half)));
-			V3 E = v3add(S, v3add(v3mul(up, -0.28f * sc), v3mul(r, 0.06f * side * sc)));
-			V3 H = v3sub(E, v3mul(up, 0.26f * sc));
+			V3 E = v3add(S, v3mul(v3norm(v3add(v3mul(up, -1.0f), v3mul(r, 0.2f * side))), k_mdlArm[ch][s][0] * sc));
+			V3 H = v3sub(E, v3mul(up, k_mdlArm[ch][s][1] * sc));
 			mdl_limb(vp, ch, MP_UP0 + 3 * s, S, E, f, r, sc, k_white);
 			mdl_limb(vp, ch, MP_FORE0 + 3 * s, E, H, f, r, sc, k_white);
 			mdl_hand(vp, ch, MP_HAND0 + 3 * s, H, E, f, r, sc, k_white);
@@ -9395,6 +9593,10 @@ static void draw_actor(const M4 *vp, int e)
 		const V3 hsc = v3(pz.sc.x * (1.0f + 0.14f * mu), pz.sc.y * (1.0f - 0.22f * mu), pz.sc.z * (1.0f - 0.30f * mu));
 		g_headVoid = vf;
 		draw_head(vp, pose_pt(&pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f), pz.r, uh, fh, hsc, k, tier, a->monster, fur, a->hat, a->face);
+		{
+			static const float eL[3] = { -0.050f, 0.016f, 0.155f }, eR[3] = { 0.050f, 0.016f, 0.155f }, mo[3] = { 0.0f, -0.068f, 0.188f };
+			draw_talk(vp, pose_pt(&pz, 0.0f, 0.19f + 0.10f * (k - 1.0f), 0.09f), pz.r, uh, fh, hsc, k, a->talk, eL, eR, mo, 0.145f, 0.155f);
+		}
 		g_headVoid = false;
 		if (vf) {                                                                 /* two curved horns */
 			static const float horn[4] = { 0.16f, 0.10f, 0.22f, 1.0f };
@@ -9624,7 +9826,9 @@ static void draw_gib(const M4 *vp, const Gib *g)
 		V3 e = v3(ca * 0.27f * sc, 0.0f, sa * 0.27f * sc);
 		if (MDL_ON) {
 			const int s0 = g->tone > 0.5f ? 1 : 0;
-			const V3 u = v3(0, 1, 0), fw = v3(-sa, 0.0f, ca), S = v3sub(g->p, e), H = v3add(g->p, e);
+			const V3 u = v3(0, 1, 0), fw = v3(-sa, 0.0f, ca), dir = v3(ca * sc, 0.0f, sa * sc);
+			const V3 S = v3sub(g->p, v3mul(dir, k_mdlArm[g->form][s0][0])), H = v3add(g->p, v3mul(dir, k_mdlArm[g->form][s0][1]));
+			g_mdlSkin = (g->form == 2) ? 0 : g->skin;
 			mdl_limb(vp, g->form, MP_UP0 + 3 * s0, S, g->p, u, fw, sc, k_white);
 			mdl_limb(vp, g->form, MP_FORE0 + 3 * s0, g->p, H, u, fw, sc, k_white);
 			mdl_hand(vp, g->form, MP_HAND0 + 3 * s0, H, g->p, u, fw, sc, k_white);
@@ -9688,7 +9892,7 @@ static void names_build(void)
 			float h = clampf(0.04f * d, 0.16f, 0.75f);
 			V3 sh = v3add(v3mul(g_camRight, h * 0.07f), v3mul(g_camUp, -h * 0.07f));
 			name_text3d(&nb, nm, v3add(top, sh), h, (Col){ 0.0f, 0.0f, 0.0f, 0.85f });          /* dark outline behind */
-			name_text3d(&nb, nm, top, h, a->monster ? C_RED : C_WHITE);
+			name_text3d(&nb, nm, top, h, a->monster ? C_RED : (g_net.rel[g_nr[e].id & 7] == 3 ? C_GREEN : C_WHITE));   /* friends are green */
 		}
 	}
 	g_nameN = nb.n;
@@ -9905,6 +10109,7 @@ int main(int argc, char **argv)
 		sfx_init();                                /* build the sound effects */
 		server_load();                             /* remembered server name (online) */
 		name_load();                               /* remembered player name */
+		dev_id_load();                             /* which console this is (for unique names) */
 		net_reset();
 		g_scene = SC_MENU;                         /* the ONLINE / OFFLINE menu is only the fallback */
 		if (g_serverHost[0]) menu_begin_online();   /* straight into the online hangout */
@@ -9939,6 +10144,7 @@ int main(int argc, char **argv)
 				grab_clear();
 				g_infoOpen = false;
 				g_passOpen = false;
+				g_friendsOpen = false;
 				g_pauseSel = 0;
 				g_touchOwner = 0;
 			} else {
