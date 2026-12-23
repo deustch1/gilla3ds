@@ -1,0 +1,30 @@
+name: Make 3D banner
+
+# Upload your model as banner/banner.glb, then this makes banner.cgfx
+on:
+  push:
+    paths:
+      - "banner/**"
+      - ".github/workflows/banner.yml"
+  workflow_dispatch:
+
+jobs:
+  banner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install gltflib==1.0.13 pillow==11.3.0
+      - name: Get the converter (pycgfx)
+        run: |
+          git clone https://github.com/skyfloogle/pycgfx
+          git -C pycgfx checkout 1f78850086f3a77c41e07162e842f97a5bf3c18a
+      - run: python pycgfx/main.py banner/banner.glb banner.cgfx
+      - name: Check the size (the 3DS limit is 512 KB)
+        run: test $(stat -c %s banner.cgfx) -le 524288
+      - uses: actions/upload-artifact@v4
+        with:
+          name: banner
+          path: banner.cgfx
