@@ -9384,8 +9384,8 @@ static void mdl_part(const M4 *vp, int ch, int part, V3 c, V3 ax, V3 ay, V3 az, 
 	const int first = g_mdlStart + k_mdlFirst[ch][part], n = k_mdlCount[ch][part], fur = k_mdlFur[ch][part];
 	if (tint != k_white || g_mdlSkin <= 0) { draw_range(&mvp, T_WHITE, first, n, tint); return; }
 	/* recoloured: draw the grey copy of the fur in the chosen colour, the rest (face, skin) as it is */
-	const int *c = k_furColors[g_mdlSkin % 6];
-	const float ft[4] = { (float)c[0] * (1.15f / 255.0f), (float)c[1] * (1.15f / 255.0f), (float)c[2] * (1.15f / 255.0f), 1.0f };
+	const int *fur_color = k_furColors[g_mdlSkin % 6];
+	const float ft[4] = { (float)fur_color[0] * (1.15f / 255.0f), (float)fur_color[1] * (1.15f / 255.0f), (float)fur_color[2] * (1.15f / 255.0f), 1.0f };
 	draw_range(&mvp, T_WHITE, first + n, fur, ft);
 	draw_range(&mvp, T_WHITE, first + fur, n - fur, k_white);
 }
