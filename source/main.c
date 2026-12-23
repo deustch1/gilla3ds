@@ -159,7 +159,7 @@ extern const u32 vshader_shbin_size;
 
 /* The version of THIS build.  Every time you publish a new .cia, add 1 here AND add 1 to LATEST_VERSION in server/worker.js.
  * Players whose game is older than the server's number see "NEW UPDATE AVAILABLE". */
-#define GAME_VERSION 7
+#define GAME_VERSION 8
 
 #define UPDATE_TMP_PATH   "sdmc:/gt3ds_update.cia"      /* the in-game updater downloads the .cia here, installs it, then deletes it */
 
@@ -169,6 +169,7 @@ extern const u32 vshader_shbin_size;
  * or leave it "" and type it inside the game instead (ONLINE > SET SERVER).  The name you type
  * in the game is remembered on the SD card in sdmc:/gt3ds_server.txt and wins over this line. */
 #define DEFAULT_SERVER_HOST "gilla3ds-server.ammogus123456.workers.dev"
+static char g_roomCode[8] = "";      /* private room code (empty = public rooms) */
 #ifndef SERVER_PATH
 #define SERVER_PATH "sdmc:/gt3ds_server.txt"
 #endif
@@ -521,6 +522,7 @@ static struct {
 	volatile u32 lastRx;       /* when the server last sent us something (ms, wraps)               */
 	volatile u32 startMs;      /* when this connection attempt began (ms, wraps)                   */
 	char      host[96];
+	char      code[8];         /* private room code */
 	char      status[80];      /* what to show the player                       */
 	LightLock lock;
 	bool      lockInit;
@@ -1018,9 +1020,9 @@ static int nt_attempt(int gen, int method, int step, int total, char *why, size_
 	/* 4) WebSocket upgrade */
 	NT_STEP("JOINING GAME...");
 	ret = snprintf(req, sizeof(req),
-	               "GET /ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+	               "GET /ws%s%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
 	               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nUser-Agent: gt3ds\r\n\r\n",
-	               host);
+	               g_nt.code[0] ? "?code=" : "", g_nt.code, host);
 	ret = nt_c_write(&c, (const u8 *)req, ret);
 	if (ret < 0) { nt_errtxt(et, sizeof(et), method, ret); NT_FAIL("COULD NOT SEND TO THE SERVER (%s)", et); }
 	{
@@ -1254,6 +1256,7 @@ static bool nt_start(const char *host, char *why, size_t whyN)
 	g_nt.poseFresh = false;
 	memset(g_nt.ballFresh, 0, sizeof(g_nt.ballFresh));
 	snprintf(g_nt.host, sizeof(g_nt.host), "%s", host);
+	snprintf(g_nt.code, sizeof(g_nt.code), "%s", g_roomCode);
 	snprintf(g_nt.status, sizeof(g_nt.status), "STARTING...");
 	for (int i = 0; i < 5; i++) g_ntDiag[i][0] = 0;
 	g_nt.state = NETS_CONNECTING;
@@ -2958,6 +2961,25 @@ static int random_node(void)       /* walkable, reachable, not on a ramp */
  * ------------------------------------------------------------------------- */
 typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 
+/* your own full models: tools/model2h.py cuts models/player.glb and models/monster2.glb into parts and makes this file
+ * on GitHub.  With it, no part of the original gorilla is drawn. */
+#if defined(__has_include)
+#  if __has_include("models_gen.h")
+#    include "models_gen.h"
+#  endif
+#endif
+#ifndef MDL_ON
+#  define MDL_ON 0
+#endif
+#if !MDL_ON
+#  define MDL_VERTS 1
+static const int   k_mdlFirst[2][9], k_mdlCount[2][9];
+static const float k_mdlC[2][9][3], k_mdlSh[2][2][3], k_mdlHeadH[2];
+static const Vertex k_mdlVerts[1];
+#endif
+enum { MP_HEAD, MP_CHEST, MP_BELLY, MP_UP0, MP_FORE0, MP_HAND0, MP_UP1, MP_FORE1, MP_HAND1 };
+static int g_mdlStart;
+
 #define MAX_STATIC_VERTS 30000
 #define HUD_VERTS        6400
 #define NAME_VERTS       1100        /* floating player names (world space, rewritten every frame) */
@@ -3167,11 +3189,13 @@ static bool build_geometry(void)
 	g_hudStart = g_nVerts;
 	g_uiStart  = g_hudStart + HUD_VERTS;
 	g_nameStart = g_uiStart + UI_VERTS;
-	size_t total = (size_t)(g_nameStart + NAME_VERTS);
+	g_mdlStart = g_nameStart + NAME_VERTS;
+	size_t total = (size_t)(g_mdlStart + MDL_VERTS);
 	g_vbo = (Vertex *)linearAlloc(sizeof(Vertex) * total);
 	if (!g_vbo) return false;
 	memset(g_vbo, 0, sizeof(Vertex) * total);
 	memcpy(g_vbo, g_cpuVerts, sizeof(Vertex) * (size_t)g_nVerts);
+	memcpy(g_vbo + g_mdlStart, k_mdlVerts, sizeof(Vertex) * MDL_VERTS);
 	GSPGPU_FlushDataCache(g_vbo, (u32)(sizeof(Vertex) * total));
 	return true;
 }
@@ -3593,7 +3617,7 @@ static V3 shoulder_pos(const Actor *a, int h)
 #define THROW_BOUNCE      0.45f     /* how bouncy walls / floors are in flight     */
 #define THROW_DAZE_T      0.6f      /* bot runners are dazed this long after landing */
 
-typedef struct { V3 p, v, hv; float r, life, age, ang, spin, tone; int skin, shape, cHand; bool on, rest, carried; } Gib;   /* shape: 0 fur ball, 1 arm, 2 meat chunk, 3 bone, 4 organ */
+typedef struct { V3 p, v, hv; float r, life, age, ang, spin, tone; int skin, form, shape, cHand; bool on, rest, carried; } Gib;   /* shape: 0 fur ball, 1 arm, 2 meat chunk, 3 bone, 4 organ */
 
 enum { PH_INTERMISSION, PH_RUNNING, PH_END, PH_WAIT };   /* PH_WAIT: online lobby, waiting for 2+ players */
 static Gib   g_gib[MAX_GIBS];
@@ -3604,6 +3628,7 @@ static Gib   g_gib[MAX_GIBS];
 typedef struct {
 	V3    p, v, up, hint, axis;     /* up = from the belly end toward the head end; hint = which way the face looks */
 	float ang, spin, life, age, hold, r;
+	int   form;
 	int   skin, kind, holder, hand; /* kind 0 = head + chest, 1 = belly, 2 = a head, 3 = chest + belly with a torn neck */
 	float bleed;                    /* seconds it still bleeds */
 	bool  pooled, on, carried;      /* carried: the monster (you) holds this piece in a hand */
@@ -3698,6 +3723,8 @@ static int count_runners(void)
 	return n;
 }
 
+static int g_goreForm = 0;          /* model of the person being torn apart: 1 = void gorilla */
+
 static void spawn_gib(V3 p, V3 v, float r, int skin, int shape)
 {
 	int slot = 0;
@@ -3709,7 +3736,7 @@ static void spawn_gib(V3 p, V3 v, float r, int skin, int shape)
 	memset(g, 0, sizeof(*g));
 	g->on = true; g->p = p; g->v = v; g->r = r; g->life = 9.0f;
 	g->ang = frand01() * 6.28f; g->spin = (frand01() - 0.5f) * 12.0f;
-	g->skin = skin; g->shape = shape; g->tone = frand01();
+	g->skin = skin; g->form = g_goreForm; g->shape = shape; g->tone = frand01();
 }
 
 /* rotate v around the unit axis k */
@@ -3734,7 +3761,7 @@ static Half *spawn_half(V3 p, V3 up, V3 hint, int skin, int kind, int holder, in
 	h->spin = (frand01() - 0.5f) * 5.0f;
 	h->life = 14.0f; h->hold = HALF_HOLD_T;
 	h->r = k_halfR[clampi(kind, 0, 3)];
-	h->skin = skin; h->kind = kind; h->holder = holder; h->hand = hand;
+	h->skin = skin; h->form = g_goreForm; h->kind = kind; h->holder = holder; h->hand = hand;
 	h->bleed = 7.0f;
 	h->on = true;
 	return h;
@@ -4571,6 +4598,7 @@ static void arm_off(int vi, int s, V3 at, V3 away)
 	if (s < 0 || s > 1 || v->armOff[s]) return;
 	v->armOff[s] = true;
 	v->bleed = 8.0f;
+	g_goreForm = v->mform;
 	V3 sh = shoulder_pos(v, s);
 	spawn_gib(at, v3((frand01() - 0.5f) * 3.0f + away.x * 2.0f, 2.0f + frand01() * 2.5f, (frand01() - 0.5f) * 3.0f + away.z * 2.0f), 0.10f, v->skin, 1);
 	for (int i = 0; i < 18; i++) {
@@ -4687,6 +4715,7 @@ static bool rip_head_split(int vi, int by, V3 away)
 	V3 hint = v3sub(m->pos, v->pos);
 	hint.y = 0.0f;
 	hint = (v3len(hint) > 0.05f) ? v3norm(hint) : yaw_rot(v3(0, 0, -1), v->yaw);
+	g_goreForm = v->mform;
 	Half *hd = spawn_half(v3add(hHead, v3mul(u, 0.04f)), u, hint, v->skin, 2, by, hh);
 	hd->hat = v->hat;
 	hd->face = v->face;
@@ -4706,6 +4735,7 @@ static void rip_actor(int vi, int by, V3 away)
 {
 	Actor *v = &g_act[vi];
 	if (!v->alive) return;
+	g_goreForm = v->mform;
 	sfx_play(SFX_SPLAT, vi == 0 ? NULL : &v->pos, 1.0f, 0.95f + 0.10f * frand01());
 	if (!rip_head_split(vi, by, away)) { /* the body tears in two: each half stays in one of the monster's hands for a moment */
 		const Actor *m = &g_act[by];
@@ -4764,6 +4794,7 @@ static void smash_actor(int vi, int by, V3 dir)
 {
 	Actor *v = &g_act[vi];
 	if (!v->alive) return;
+	g_goreForm = v->mform;
 	V3 c = v->pos;
 	V3 away = v3(dir.x, 0.0f, dir.z);
 	away = (v3len(away) > 0.05f) ? v3norm(away) : v3(0, 0, 1);
@@ -7193,7 +7224,8 @@ static void hud_build(void)
 	/* the hangout: just a place to be (the game starts only for people who walk into the portal) */
 	if (hang) {
 		vb_text_c(b, 200, 34, 3, g_zone == 3 ? "SANDBOX" : "HANGOUT", C_YELLOW, true);
-		snprintf(buf, sizeof(buf), "%d PLAYERS HERE", g_net.nPlayers);
+		if (g_roomCode[0]) snprintf(buf, sizeof(buf), "PRIVATE ROOM %s - %d PLAYERS HERE", g_roomCode, g_net.nPlayers);
+		else snprintf(buf, sizeof(buf), "%d PLAYERS HERE", g_net.nPlayers);
 		vb_text_c(b, 200, 62, 1, buf, C_CREAM, true);
 		if (g_net.queued) {
 			if (g_net.voting) snprintf(buf, sizeof(buf), "VOTE FOR A MAP: BACKROOMS %d   SCHOOL %d", g_net.votes[0], g_net.votes[1]);
@@ -7759,6 +7791,27 @@ static void name_edit(void)
 	}
 }
 
+/* type a private room code (letters and numbers, up to 6).  Empty = public rooms.  true = it changed */
+static bool code_edit(void)
+{
+	static SwkbdState kb;
+	char buf[24], clean[8];
+	int n = 0;
+	snprintf(buf, sizeof(buf), "%s", g_roomCode);
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, 6);
+	swkbdSetHintText(&kb, "room code (empty = public)");
+	swkbdSetInitialText(&kb, buf);
+	swkbdSetValidation(&kb, SWKBD_ANYTHING, 0, 0);
+	SwkbdButton b = swkbdInputText(&kb, buf, sizeof(buf));
+	if (b == SWKBD_BUTTON_NONE || b == SWKBD_BUTTON_LEFT) return false;
+	for (int i = 0; buf[i] && n < 6; i++)
+		if (isalnum((unsigned char)buf[i])) clean[n++] = (char)toupper((unsigned char)buf[i]);
+	clean[n] = 0;
+	if (strcmp(clean, g_roomCode) == 0) return false;
+	snprintf(g_roomCode, sizeof(g_roomCode), "%s", clean);
+	return true;
+}
+
 static bool hit(int px, int py, int x, int y, int w, int h) { return px >= x && px < x + w && py >= y && py < y + h; }
 
 static void menu_begin_online(void)
@@ -7823,6 +7876,7 @@ static void menu_frame(u32 down)
 		if (down & KEY_B) name_edit();
 		if (down & KEY_X) g_infoOpen = true;
 		if (down & KEY_SELECT) up_open(g_serverHost);
+		if (down & (KEY_L | KEY_R)) code_edit();
 		if (tap) {
 			if (hit(px, py, 20, 42, 280, 44)) goOnline = true;
 			else if (hit(px, py, 20, 92, 280, 44)) goOffline = true;
@@ -7830,6 +7884,7 @@ static void menu_frame(u32 down)
 			else if (hit(px, py, 165, 144, 135, 26)) g_infoOpen = true;
 			else if (hit(px, py, 20, 176, 135, 26)) name_edit();
 			else if (hit(px, py, 165, 176, 135, 26)) up_open(g_serverHost);
+			else if (hit(px, py, 20, 205, 280, 20)) code_edit();
 		}
 		if (goOffline) {
 			g_online = false;
@@ -7919,10 +7974,10 @@ static void menu_ui_build(void)
 		snprintf(buf, sizeof(buf), "NAME: %s", g_playerName[0] ? g_playerName : "(TAP TO SET)");
 		menu_btn(b, 20, 176, 135, 26, buf, 1, false);
 		menu_btn(b, 165, 176, 135, 26, "UPDATE GAME", 1, false);
-		snprintf(buf, sizeof(buf), "SERVER: %s", g_serverHost[0] ? g_serverHost : "(NOT SET YET)");
-		vb_text(b, 8, 208, 1, buf, g_serverHost[0] ? C_CREAM : C_YELLOW);
-		if (g_menuNote[0]) vb_text(b, 8, 220, 1, g_menuNote, C_YELLOW);
-		vb_text(b, 8, 232, 1, "Y:SERVER B:NAME X:INFO SELECT:UPDATE START:EXIT", C_GREY);
+		snprintf(buf, sizeof(buf), "PRIVATE CODE: %s  (L/R)", g_roomCode[0] ? g_roomCode : "NONE");
+		menu_btn(b, 20, 205, 280, 20, buf, 1, g_roomCode[0] != 0);
+		if (g_menuNote[0]) vb_text(b, 8, 230, 1, g_menuNote, C_YELLOW);
+		else vb_text(b, 8, 230, 1, "Y:SERVER B:NAME X:INFO SELECT:UPDATE START:EXIT", C_GREY);
 	} else {
 		char st[80];
 		int s = nt_get_status(st, sizeof(st));
@@ -8096,10 +8151,10 @@ static void up_ui_build(void)
 }
 
 static void pass_frame(u32 down);
-enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN, PA_NAME, PA_PASS, PA_UPDATE };
+enum { PA_RESUME, PA_MIC, PA_INFO, PA_MENU, PA_QUIT, PA_RESPAWN, PA_NAME, PA_PASS, PA_UPDATE, PA_CODE };
 #define PAUSE_Y0    42
-#define PAUSE_STEP  24
-#define PAUSE_H     21
+#define PAUSE_STEP  21
+#define PAUSE_H     19
 
 static int pause_items(int *ids)             /* which rows the pause menu has (NET INFO only makes sense online) */
 {
@@ -8110,6 +8165,7 @@ static int pause_items(int *ids)             /* which rows the pause menu has (N
 	if (g_online) ids[n++] = PA_MIC;
 	if (g_online) ids[n++] = PA_INFO;
 	if (g_online) ids[n++] = PA_NAME;
+	if (g_online) ids[n++] = PA_CODE;
 	ids[n++] = PA_UPDATE;
 	ids[n++] = PA_MENU;
 	ids[n++] = PA_QUIT;
@@ -8124,7 +8180,7 @@ static void pause_frame(u32 down)
 	tp.px = 0; tp.py = 0;
 	bool tap = (down & KEY_TOUCH) != 0;
 	if (tap) hidTouchRead(&tp);
-	int ids[8];
+	int ids[12];
 	int n = pause_items(ids);
 	int pick = -1;
 	if (g_pauseSel >= n) g_pauseSel = 0;
@@ -8144,6 +8200,9 @@ static void pause_frame(u32 down)
 	case PA_INFO:   g_infoOpen = true; break;
 	case PA_NAME:   name_edit(); break;
 	case PA_UPDATE: up_open(g_serverHost); break;
+	case PA_CODE:
+		if (code_edit()) { return_to_menu(NULL); menu_begin_online(); }     /* reconnect into that room */
+		break;
 	case PA_MENU:   return_to_menu(g_online ? "YOU LEFT THE ONLINE GAME" : NULL); break;
 	default:        g_quit = true; break;
 	}
@@ -8157,10 +8216,10 @@ static void pause_ui_build(void)
 	vb_rect(b, 0, 34, 320, 2, C_PANEL2);
 	vb_text(b, 8, 10, 2, "PAUSED", C_YELLOW);
 	vb_text(b, 120, 14, 1, g_online ? "ONLINE: THE GAME KEEPS RUNNING" : "OFFLINE: THE GAME IS STOPPED", C_CREAM);
-	int ids[8];
+	int ids[12];
 	int n = pause_items(ids);
 	for (int i = 0; i < n; i++) {
-		const char *lab = (ids[i] == PA_UPDATE) ? (g_net.latest > GAME_VERSION ? "UPDATE GAME (NEW!)" : "UPDATE GAME") : (ids[i] == PA_PASS) ? "GILLA PASS" : (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_NAME ? "SET NAME" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"))));
+		const char *lab = (ids[i] == PA_CODE) ? "PRIVATE CODE" : (ids[i] == PA_UPDATE) ? (g_net.latest > GAME_VERSION ? "UPDATE GAME (NEW!)" : "UPDATE GAME") : (ids[i] == PA_PASS) ? "GILLA PASS" : (ids[i] == PA_RESUME) ? "RESUME" : (ids[i] == PA_RESPAWN) ? "RESPAWN" : (ids[i] == PA_MIC ? (g_vcMuted ? "UNMUTE MIC" : "MUTE MIC") : (ids[i] == PA_INFO ? "NET INFO" : (ids[i] == PA_NAME ? "SET NAME" : (ids[i] == PA_MENU ? "MAIN MENU" : "QUIT GAME"))));
 		menu_btn(b, 20, (float)(PAUSE_Y0 + i * PAUSE_STEP), 280, (float)PAUSE_H, lab, 2, i == g_pauseSel);
 	}
 	vb_text(b, 8, 232, 1, "D-PAD + A OR TAP    B / START: RESUME", C_GREY);
@@ -9155,10 +9214,161 @@ static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, i
  *   tier 0 close  : everything
  *   tier 1 middle : one-piece torso, head + face + ears, box arms
  *   tier 2 far    : torso, head, arms, fists */
+/* ---- your own models ---- */
+static void mdl_part(const M4 *vp, int ch, int part, V3 c, V3 ax, V3 ay, V3 az, const float tint[4])
+{
+	M4 m = m4_basis(ax, ay, az, c);
+	M4 mvp = m4_mul(vp, &m);
+	draw_range(&mvp, T_WHITE, g_mdlStart + k_mdlFirst[ch][part], k_mdlCount[ch][part], tint);
+}
+
+/* axes for an arm piece that points along z.  up / fwd = the body's axes */
+static void mdl_frame(V3 z, V3 up, V3 fwd, V3 *x, V3 *y)
+{
+	V3 ref = (fabsf(v3dot(z, up)) > 0.9f) ? fwd : up;
+	*y = v3norm(v3sub(ref, v3mul(z, v3dot(ref, z))));
+	*x = v3cross(z, *y);
+}
+
+/* upper arm / forearm stretched from a to b */
+static void mdl_limb(const M4 *vp, int ch, int part, V3 a, V3 b, V3 up, V3 fwd, float thick, const float tint[4])
+{
+	V3 d = v3sub(b, a), x, y;
+	float len = v3len(d);
+	if (len < 0.02f) return;
+	V3 z = v3mul(d, 1.0f / len);
+	mdl_frame(z, up, fwd, &x, &y);
+	mdl_part(vp, ch, part, a, v3mul(x, thick), v3mul(y, thick), v3mul(z, len), tint);
+}
+
+static void mdl_hand(const M4 *vp, int ch, int part, V3 at, V3 from, V3 up, V3 fwd, float k, const float tint[4])
+{
+	V3 z = v3norm(v3sub(at, from)), x, y;
+	if (v3len(z) < 0.5f) z = fwd;
+	mdl_frame(z, up, fwd, &x, &y);
+	mdl_part(vp, ch, part, at, v3mul(x, k), v3mul(y, k), v3mul(z, k), tint);
+}
+
+static V3 mdl_body_pt(const Pose *pz, const float c[3], float k, float lift)
+{
+	return pose_pt(pz, c[0] * k, c[1] * k + lift, c[2] * k);
+}
+
+/* the whole body.  overlay = false: the model itself.  true: see-through colour (monster, held, hurt, hands, blood) */
+static void mdl_actor(const M4 *vp, int e, bool overlay)
+{
+	const Actor *a = &g_act[e];
+	const bool self = (e == 0) && !g_mirror;
+	const int ch = a->mform ? 1 : 0;
+	const float k = mon_k(a), kb = self ? 1.0f : k;
+	const float lift = 0.38f * (kb - 1.0f);                 /* a bigger monster must not stand in the floor */
+	const int tier = self ? 0 : lod_at(a->pos, 0);
+	Pose pz;
+	actor_pose(a, e, &pz);
+	const bool red = a->monster || a->holder >= 0;
+	const float rt[4] = { a->monster ? (a->mform ? 0.55f : 1.0f) : 0.85f, a->monster ? 0.10f : 0.0f,
+	                      a->monster && a->mform ? 0.95f : 0.05f, a->monster ? 0.38f : 0.25f + 0.5f * a->tear };
+
+	if (!overlay || red) {
+		const float *t = overlay ? rt : k_white;
+		const V3 r = v3mul(pz.r, pz.sc.x * kb), u = v3mul(pz.up, pz.sc.y * kb), f = v3mul(pz.f, pz.sc.z * kb);
+		mdl_part(vp, ch, MP_CHEST, mdl_body_pt(&pz, k_mdlC[ch][MP_CHEST], kb, lift), r, u, f, t);
+		mdl_part(vp, ch, MP_BELLY, mdl_body_pt(&pz, k_mdlC[ch][MP_BELLY], kb, lift), r, u, f, t);
+	}
+	if (!self) {                                            /* your own head would block the camera */
+		const float pp = clampf(a->pitch, -0.6f, 0.6f), cp = cosf(pp), sp = sinf(pp);
+		const V3 fh = v3add(v3mul(pz.f, cp), v3mul(pz.up, sp));
+		const V3 uh = v3add(v3mul(pz.up, cp), v3mul(pz.f, -sp));
+		const float mu = clampf(a->dmg / 1.6f, 0.0f, 1.0f);
+		const V3 hsc = v3(pz.sc.x * (1.0f + 0.14f * mu), pz.sc.y * (1.0f - 0.22f * mu), pz.sc.z * (1.0f - 0.30f * mu));
+		const V3 hc = mdl_body_pt(&pz, k_mdlC[ch][MP_HEAD], kb, lift);
+		const V3 hx = v3mul(pz.r, hsc.x * kb), hy = v3mul(uh, hsc.y * kb), hz = v3mul(fh, hsc.z * kb);
+		if (!overlay) {
+			mdl_part(vp, ch, MP_HEAD, hc, hx, hy, hz, k_white);
+			if (a->hat || a->face)
+				draw_cosmetics(vp, hc, pz.r, uh, fh, hsc, kb * k_mdlHeadH[ch] / 0.155f, tier, a->hat, a->face);
+		} else {
+			if (red) mdl_part(vp, ch, MP_HEAD, hc, hx, hy, hz, rt);
+			if (a->dmg > 0.01f) {                           /* bruised */
+				const float bt[4] = { 0.55f, 0.08f, 0.20f, 0.30f + 0.55f * mu };
+				mdl_part(vp, ch, MP_HEAD, hc, hx, hy, hz, bt);
+			}
+		}
+	}
+	for (int h = 0; h < 2; h++) {
+		const V3 S = mdl_body_pt(&pz, k_mdlSh[ch][h], kb, lift);
+		const V3 E = v3add(a->hand[h].elbow, pz.arm[h]), H = v3add(a->hand[h].H, pz.arm[h]);
+		const int up = MP_UP0 + 3 * h, fore = MP_FORE0 + 3 * h, hand = MP_HAND0 + 3 * h;
+		if (a->armOff[h]) {                                 /* ripped off: a bloody stump */
+			static const float stump[4] = { 0.70f, 0.04f, 0.05f, 1.0f };
+			if (!overlay && !self) draw_sphere(vp, S, 0.065f * k, 2, T_WHITE, stump);
+			continue;
+		}
+		const float fist = (a->hand[h].grabbed ? 0.85f : 1.0f) * k;
+		if (!overlay) {
+			mdl_limb(vp, ch, up, S, E, pz.up, pz.f, k, k_white);
+			mdl_limb(vp, ch, fore, E, H, pz.up, pz.f, k, k_white);
+			mdl_hand(vp, ch, hand, H, E, pz.up, pz.f, fist, k_white);
+			if (h == 1 && has_hammer(a)) draw_hammer(vp, a, pz.arm[h]);
+			continue;
+		}
+		if (a->gore > 0.0f) {
+			const float bt[4] = { 0.50f, 0.02f, 0.03f, clampf(a->gore / 3.0f, 0.0f, 1.0f) * 0.75f };
+			mdl_limb(vp, ch, fore, E, H, pz.up, pz.f, k, bt);
+			mdl_hand(vp, ch, hand, H, E, pz.up, pz.f, fist, bt);
+		}
+		const int st = hand_vstate(a, e, h);
+		if (st) mdl_hand(vp, ch, hand, H, E, pz.up, pz.f, fist, k_state[st]);
+	}
+}
+
+/* a torn-off piece of your model */
+static void mdl_half(const M4 *vp, const Half *h, V3 r, V3 up, V3 f, float sc)
+{
+	static const float wound[4] = { 0.62f, 0.03f, 0.05f, 1.0f };
+	static const float meat[4] = { 0.88f, 0.14f, 0.12f, 1.0f };
+	const int ch = h->form;
+	const V3 x = v3mul(r, sc), y = v3mul(up, sc), z = v3mul(f, sc);
+	const float *cc = k_mdlC[ch][MP_CHEST], *cb = k_mdlC[ch][MP_BELLY], *chd = k_mdlC[ch][MP_HEAD];
+	const float half = fmaxf(0.06f, 0.5f * (cc[1] - cb[1])) * sc;       /* half the height of one torso piece */
+	V3 wc = h->p;
+	if (h->kind == 0) {
+		mdl_part(vp, ch, MP_CHEST, h->p, x, y, z, k_white);
+		V3 hc = v3add(h->p, v3add(v3mul(x, chd[0] - cc[0]), v3add(v3mul(y, chd[1] - cc[1]), v3mul(z, chd[2] - cc[2]))));
+		mdl_part(vp, ch, MP_HEAD, hc, x, y, z, k_white);
+		wc = v3sub(h->p, v3mul(up, half));
+	} else if (h->kind == 1) {
+		mdl_part(vp, ch, MP_BELLY, h->p, x, y, z, k_white);
+		wc = v3add(h->p, v3mul(up, half));
+	} else if (h->kind == 2) {
+		mdl_part(vp, ch, MP_HEAD, h->p, x, y, z, k_white);
+		if (h->hat || h->face)
+			draw_cosmetics(vp, h->p, r, up, f, v3(sc, sc, sc), k_mdlHeadH[ch] / 0.155f, 1, h->hat, h->face);
+		wc = v3sub(h->p, v3mul(up, k_mdlHeadH[ch] * sc));
+	} else {
+		mdl_part(vp, ch, MP_CHEST, v3add(h->p, v3mul(up, half)), x, y, z, k_white);
+		mdl_part(vp, ch, MP_BELLY, v3sub(h->p, v3mul(up, half)), x, y, z, k_white);
+		wc = v3add(h->p, v3mul(up, 2.0f * half));
+		for (int s = 0; s < 2; s++) {
+			if ((h->armsOff >> s) & 1) continue;
+			const float side = s ? 1.0f : -1.0f;
+			V3 S = v3add(h->p, v3add(v3mul(r, k_mdlSh[ch][s][0] * sc), v3mul(up, half)));
+			V3 E = v3add(S, v3add(v3mul(up, -0.28f * sc), v3mul(r, 0.06f * side * sc)));
+			V3 H = v3sub(E, v3mul(up, 0.26f * sc));
+			mdl_limb(vp, ch, MP_UP0 + 3 * s, S, E, f, r, sc, k_white);
+			mdl_limb(vp, ch, MP_FORE0 + 3 * s, E, H, f, r, sc, k_white);
+			mdl_hand(vp, ch, MP_HAND0 + 3 * s, H, E, f, r, sc, k_white);
+		}
+	}
+	draw_ell(vp, wc, r, up, f, 0.10f * sc, 0.03f * sc, 0.085f * sc, 2, T_WHITE, wound);
+	draw_ell(vp, wc, r, up, f, 0.065f * sc, 0.04f * sc, 0.055f * sc, 2, T_WHITE, meat);
+}
+
 static void draw_actor(const M4 *vp, int e)
 {
 	const Actor *a = &g_act[e];
 	if (!a->alive) return;
+	if (MDL_ON) { mdl_actor(vp, e, false); return; }
 	const bool self = (e == 0) && !g_mirror;
 	const bool vf = a->mform != 0;             /* the Gilla Pass VOID GORILLA            */
 	const int fur = vf ? T_VOID : T_FUR0 + a->skin;
@@ -9230,6 +9440,12 @@ static void draw_actor_overlay(const M4 *vp, int e)
 {
 	const Actor *a = &g_act[e];
 	if (!a->alive) return;
+	if (MDL_ON) {                                           /* same shape as the model, so it needs "greater or equal" */
+		C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+		mdl_actor(vp, e, true);
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+		return;
+	}
 	const bool self = (e == 0) && !g_mirror;
 	const float k = mon_k(a);
 	const float kb = self ? 1.0f : k;
@@ -9285,6 +9501,7 @@ static void draw_half(const M4 *vp, const Half *h)
 	if (v3len(r) < 0.1f) r = v3(1, 0, 0);
 	r = v3norm(r);
 	V3 f = v3cross(up, r);
+	if (MDL_ON) { mdl_half(vp, h, r, up, f, sc); return; }
 	const int tier = lod_at(h->p, 0);
 	static const float wound[4] = { 0.62f, 0.03f, 0.05f, 1.0f };
 	static const float meat[4] = { 0.88f, 0.14f, 0.12f, 1.0f };
@@ -9405,6 +9622,15 @@ static void draw_gib(const M4 *vp, const Gib *g)
 	} else {                                               /* arm with a raw red stump */
 		static const float stump[4] = { 0.70f, 0.04f, 0.05f, 1.0f };
 		V3 e = v3(ca * 0.27f * sc, 0.0f, sa * 0.27f * sc);
+		if (MDL_ON) {
+			const int s0 = g->tone > 0.5f ? 1 : 0;
+			const V3 u = v3(0, 1, 0), fw = v3(-sa, 0.0f, ca), S = v3sub(g->p, e), H = v3add(g->p, e);
+			mdl_limb(vp, g->form, MP_UP0 + 3 * s0, S, g->p, u, fw, sc, k_white);
+			mdl_limb(vp, g->form, MP_FORE0 + 3 * s0, g->p, H, u, fw, sc, k_white);
+			mdl_hand(vp, g->form, MP_HAND0 + 3 * s0, H, g->p, u, fw, sc, k_white);
+			draw_sphere(vp, S, 0.06f * sc, 2, T_WHITE, stump);
+			return;
+		}
 		draw_limb(vp, v3sub(g->p, e), v3add(g->p, e), 0.11f * sc, T_FUR0 + g->skin, tint);
 		draw_sphere(vp, v3add(g->p, e), 0.07f * sc, 2, T_WHITE, stump);
 	}
