@@ -9390,8 +9390,8 @@ static void mdl_part(const M4 *vp, int ch, int part, V3 c, V3 ax, V3 ay, V3 az, 
 	if (part == MP_HEAD) first += clampi(g_mdlTalk, 0, MDL_LEVELS - 1) * (n + fur);      /* every face is stored after the last */
 	if (tint != k_white || g_mdlSkin <= 0) { draw_range(&mvp, T_WHITE, first, n, tint); return; }
 	/* recoloured: draw the grey copy of the fur in the chosen colour, the rest (face, skin) as it is */
-	const int *c = k_furColors[g_mdlSkin % 6];
-	const float ft[4] = { (float)c[0] * (1.15f / 255.0f), (float)c[1] * (1.15f / 255.0f), (float)c[2] * (1.15f / 255.0f), 1.0f };
+	const int k_furColors[g_mdlSkin % 6];
+	const float ft[4] = { (float)furColors[0] * (1.15f / 255.0f), (float)furColors[1] * (1.15f / 255.0f), (float)furColors[2] * (1.15f / 255.0f), 1.0f };
 	draw_range(&mvp, T_WHITE, first + n, fur, ft);
 	draw_range(&mvp, T_WHITE, first + fur, n - fur, k_white);
 }
