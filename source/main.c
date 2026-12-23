@@ -2976,9 +2976,10 @@ typedef struct { float x, y, z, u, v, r, g, b, a; } Vertex;
 #  define MDL_VERTS 1
 #  define MDL_HAS1 0
 #  define MDL_HAS2 0
-static const int   k_mdlFirst[3][9], k_mdlCount[3][9], k_mdlFur[3][9];
+#  define MDL_LEVELS 1
+static const int   k_mdlFirst[2][3][9], k_mdlCount[2][3][9], k_mdlFur[2][3][9];
 static const float k_mdlC[3][9][3], k_mdlSh[3][2][3], k_mdlArm[3][2][2], k_mdlHeadH[3], k_mdlTop[3], k_mdlFront[3];
-static const float k_mdlFace[3][3][3], k_mdlFaceSize[3][2];
+static const float k_mdlJoint[3][2][2][5];
 static const Vertex k_mdlVerts[1];
 #endif
 enum { MP_HEAD, MP_CHEST, MP_BELLY, MP_UP0, MP_FORE0, MP_HAND0, MP_UP1, MP_FORE1, MP_HAND1 };
@@ -9377,15 +9378,20 @@ static void draw_head(const M4 *vp, V3 hc, V3 r, V3 uh, V3 fh, V3 sc, float k, i
  *   tier 2 far    : torso, head, arms, fists */
 /* ---- your own models ---- */
 static int g_mdlSkin = 0;          /* fur colour of the model being drawn: 0 = the colours in your file */
+static int g_mdlLod = 0;           /* 0 = detailed, 1 = lighter (far away, or the game is struggling) */
+static int g_mdlTalk = 0;          /* which talking face the head shows: 0 = quiet .. MDL_LEVELS-1 = yelling */
+static int mdl_lod_at(V3 p) { return (g_quality > 1 || v3len(v3sub(p, g_camEye)) > (g_quality ? 2.0f : 4.0f)) ? 1 : 0; }
 static void mdl_part(const M4 *vp, int ch, int part, V3 c, V3 ax, V3 ay, V3 az, const float tint[4])
 {
 	M4 m = m4_basis(ax, ay, az, c);
 	M4 mvp = m4_mul(vp, &m);
-	const int first = g_mdlStart + k_mdlFirst[ch][part], n = k_mdlCount[ch][part], fur = k_mdlFur[ch][part];
+	const int n = k_mdlCount[g_mdlLod][ch][part], fur = k_mdlFur[g_mdlLod][ch][part];
+	int first = g_mdlStart + k_mdlFirst[g_mdlLod][ch][part];
+	if (part == MP_HEAD) first += clampi(g_mdlTalk, 0, MDL_LEVELS - 1) * (n + fur);      /* every face is stored after the last */
 	if (tint != k_white || g_mdlSkin <= 0) { draw_range(&mvp, T_WHITE, first, n, tint); return; }
 	/* recoloured: draw the grey copy of the fur in the chosen colour, the rest (face, skin) as it is */
-	const int *fur_color = k_furColors[g_mdlSkin % 6];
-	const float ft[4] = { (float)fur_color[0] * (1.15f / 255.0f), (float)fur_color[1] * (1.15f / 255.0f), (float)fur_color[2] * (1.15f / 255.0f), 1.0f };
+	const int *c = k_furColors[g_mdlSkin % 6];
+	const float ft[4] = { (float)c[0] * (1.15f / 255.0f), (float)c[1] * (1.15f / 255.0f), (float)c[2] * (1.15f / 255.0f), 1.0f };
 	draw_range(&mvp, T_WHITE, first + n, fur, ft);
 	draw_range(&mvp, T_WHITE, first + fur, n - fur, k_white);
 }
@@ -9439,6 +9445,16 @@ static V3 mdl_body_pt(const Pose *pz, const float c[3], float k, float lift)
 	return pose_pt(pz, c[0] * k, c[1] * k + lift, c[2] * k);
 }
 
+/* a ball in a shoulder / elbow, in the colour of the arm there, so no gap opens when the arm bends */
+static void mdl_joint(const M4 *vp, int ch, int h, int j, V3 at, float k)
+{
+	const float *q = k_mdlJoint[ch][h][j];
+	float t[4] = { q[1], q[2], q[3], 1.0f };
+	if (g_mdlSkin > 0 && q[4] > 0.5f)
+		for (int i = 0; i < 3; i++) t[i] = (float)k_furColors[g_mdlSkin % 6][i] / 255.0f;
+	draw_sphere(vp, at, q[0] * k, g_mdlLod ? 2 : 1, T_WHITE, t);
+}
+
 /* the whole body.  overlay = false: the model itself.  true: see-through colour (monster, held, hurt, hands, blood) */
 static void mdl_actor(const M4 *vp, int e, bool overlay)
 {
@@ -9452,6 +9468,8 @@ static void mdl_actor(const M4 *vp, int e, bool overlay)
 	Pose pz;
 	actor_pose(a, e, &pz);
 	g_mdlSkin = (ch == 2) ? 0 : a->skin;
+	g_mdlLod = self ? 0 : mdl_lod_at(a->pos);
+	g_mdlTalk = 0;
 	if (self) {                                             /* lower / pull back your own body so it stays out of the camera */
 		pz.org = v3add(pz.org, v3mul(pz.up, fminf(0.0f, -0.12f - k_mdlTop[ch])));
 		pz.org = v3add(pz.org, v3mul(pz.f, fminf(0.0f, 0.08f - k_mdlFront[ch])));
@@ -9475,12 +9493,12 @@ static void mdl_actor(const M4 *vp, int e, bool overlay)
 		const V3 hc = mdl_body_pt(&pz, k_mdlC[ch][MP_HEAD], kb, lift);
 		const V3 hx = v3mul(pz.r, hsc.x * kb), hy = v3mul(uh, hsc.y * kb), hz = v3mul(fh, hsc.z * kb);
 		if (!overlay) {
+			g_mdlTalk = (int)(clampf(a->talk, 0.0f, 1.0f) * (float)(MDL_LEVELS - 1) + 0.5f);
 			mdl_part(vp, ch, MP_HEAD, hc, hx, hy, hz, k_white);
-			draw_talk(vp, hc, pz.r, uh, fh, hsc, kb, a->talk, k_mdlFace[ch][0], k_mdlFace[ch][1], k_mdlFace[ch][2],
-			          k_mdlFaceSize[ch][0], k_mdlFaceSize[ch][1]);
 			if (a->hat || a->face)
 				draw_cosmetics(vp, hc, pz.r, uh, fh, hsc, kb * k_mdlHeadH[ch] / 0.155f, tier, a->hat, a->face);
 		} else {
+			g_mdlTalk = (int)(clampf(a->talk, 0.0f, 1.0f) * (float)(MDL_LEVELS - 1) + 0.5f);
 			if (red) mdl_part(vp, ch, MP_HEAD, hc, hx, hy, hz, rt);
 			if (a->dmg > 0.01f) {                           /* bruised */
 				const float bt[4] = { 0.55f, 0.08f, 0.20f, 0.30f + 0.55f * mu };
@@ -9502,6 +9520,8 @@ static void mdl_actor(const M4 *vp, int e, bool overlay)
 		}
 		const float fist = (a->hand[h].grabbed ? 0.85f : 1.0f) * k;
 		if (!overlay) {
+			if (!self) mdl_joint(vp, ch, h, 0, S, tk);
+			mdl_joint(vp, ch, h, 1, E, tk);
 			mdl_limb(vp, ch, up, S, E, pz.up, pz.f, tk, k_white);
 			mdl_limb(vp, ch, fore, E, H, pz.up, pz.f, tk, k_white);
 			mdl_hand(vp, ch, hand, H, E, pz.up, pz.f, fist, k_white);
@@ -9526,6 +9546,8 @@ static void mdl_half(const M4 *vp, const Half *h, V3 r, V3 up, V3 f, float sc)
 	static const float meat[4] = { 0.88f, 0.14f, 0.12f, 1.0f };
 	const int ch = h->form;
 	g_mdlSkin = (ch == 2) ? 0 : h->skin;
+	g_mdlLod = mdl_lod_at(h->p);
+	g_mdlTalk = 0;
 	const V3 x = v3mul(r, sc), y = v3mul(up, sc), z = v3mul(f, sc);
 	const float *cc = k_mdlC[ch][MP_CHEST], *cb = k_mdlC[ch][MP_BELLY], *chd = k_mdlC[ch][MP_HEAD];
 	const float half = fmaxf(0.06f, 0.5f * (cc[1] - cb[1])) * sc;       /* half the height of one torso piece */
@@ -9829,6 +9851,7 @@ static void draw_gib(const M4 *vp, const Gib *g)
 			const V3 u = v3(0, 1, 0), fw = v3(-sa, 0.0f, ca), dir = v3(ca * sc, 0.0f, sa * sc);
 			const V3 S = v3sub(g->p, v3mul(dir, k_mdlArm[g->form][s0][0])), H = v3add(g->p, v3mul(dir, k_mdlArm[g->form][s0][1]));
 			g_mdlSkin = (g->form == 2) ? 0 : g->skin;
+			g_mdlLod = mdl_lod_at(g->p);
 			mdl_limb(vp, g->form, MP_UP0 + 3 * s0, S, g->p, u, fw, sc, k_white);
 			mdl_limb(vp, g->form, MP_FORE0 + 3 * s0, g->p, H, u, fw, sc, k_white);
 			mdl_hand(vp, g->form, MP_HAND0 + 3 * s0, H, g->p, u, fw, sc, k_white);
@@ -9883,7 +9906,7 @@ static void names_build(void)
 		for (int e = 1; e < NUM_ACTORS; e++) {
 			const Actor *a = &g_act[e];
 			if (!a->alive || !g_nr[e].used) continue;
-			V3 top = v3add(a->pos, v3(0.0f, a->monster ? 0.95f : 0.80f, 0.0f));
+			V3 top = v3add(a->pos, v3(0.0f, (a->monster ? 0.95f : 0.80f) + (MDL_ON ? 0.25f : 0.0f), 0.0f));
 			float d = v3len(v3sub(top, g_camEye));
 			if (d > 30.0f || !in_view(top, 1.0f)) continue;
 			char nm[24];
