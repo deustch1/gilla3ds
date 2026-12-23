@@ -2,11 +2,13 @@
 """Turns your FULL models into source/models_gen.h.  GitHub runs this before every build.
 
    models/player.glb    every gorilla in the game
+   models/monster1.glb  the normal monster (without it, the player model is used)
    models/monster2.glb  the void gorilla (without it, the player model is used)
 
 The script cuts each model into head, chest, belly, upper arms, forearms and hands by itself.
 Open models_preview_*.png (download "model-preview" on the Actions page) to see where it cut.
 models/model.txt, optional, one line per model:   player turn=180 size=1.1 armcut=0.35 head=0.3
+The talking eyes and mouth can be moved too (fractions of half the head):   player eyex=0.36 eyey=0.12 mouthy=-0.42
 """
 import base64, io, json, math, os, struct, sys
 
@@ -317,9 +319,56 @@ def options(folder):
                 out[words[0].lower()] = {k: float(v) for k, v in (w.split("=") for w in words[1:])}
     return out
 
+def face_spots(verts, opt):
+    """where the talking eyes and mouth sit: on the front surface of the finished head"""
+    tris = [[v[:3] for v in verts[i:i + 3]] for i in range(0, len(verts), 3)]
+    size = lambda i: sorted(abs(v[i]) for v in verts)[int(len(verts) * 0.9)]     # ignores ears, horns, hair tips
+    w, h = size(0), size(1)
+
+    def front(x, y):
+        best = None
+        for a, b, c in tris:
+            d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(d) < 1e-12: continue
+            u = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / d
+            t = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / d
+            if u >= 0 and t >= 0 and u + t <= 1:
+                z = u * a[2] + t * b[2] + (1 - u - t) * c[2]
+                best = z if best is None else max(best, z)
+        return best
+
+    def spot(x, y):
+        zs = [front(x + dx * w, y + dy * h) for dx in (-0.12, 0, 0.12) for dy in (-0.1, 0, 0.1)]
+        zs = [z for z in zs if z is not None]
+        return (x, y, (max(zs) if zs else max(v[2] for v in verts)) + 0.004)
+
+    ex, ey, my = opt.get("eyex", 0.36) * w, opt.get("eyey", 0.12) * h, opt.get("mouthy", -0.42) * h
+    return [spot(-ex, ey), spot(ex, ey), spot(0.0, my)], (w, h)
+
 def finish(parts, arms):
     """shrink each part to its triangle budget and put it around its own centre"""
-    out, centres = {}, {}
+    out, centres, nfur = {}, {}, {}
+    # the fur is the colour that covers most of the model; it gets stored as grey so the game can recolour it
+    lum = lambda c: 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+    avg = lambda t: mean([colour(c) for c in t])
+    buckets = {}
+    for name in PARTS:
+        for t in parts[name]:
+            g = [c[0] for c in t]
+            n = cross(sub(g[1], g[0]), sub(g[2], g[0]))
+            area = math.sqrt(dot(n, n))
+            c = avg(t)
+            b = buckets.setdefault(tuple(int(v * 7.99) for v in c), [0.0, (0.0, 0.0, 0.0)])
+            b[0] += area
+            b[1] = add(b[1], mul(c, area))
+    area, total = max(buckets.values(), key=lambda b: b[0])
+    base = mul(total, 1.0 / (area or 1.0))
+    chroma = lambda c: mul(c, 1.0 / (sum(c) or 1.0))
+
+    def is_fur(c):
+        if math.dist(c, base) < 0.16: return True
+        return (lum(c) > 0.08 and 0.5 < lum(c) / max(lum(base), 0.05) < 1.7
+                and math.dist(chroma(c), chroma(base)) < 0.06)
     light = norm((0.35, 0.85, 0.40))
     for name, limit in zip(PARTS, LIMIT):
         if not parts[name]:
@@ -340,16 +389,24 @@ def finish(parts, arms):
             origin, k = (handc, 1.0) if name[:-1] == "HAND" else (a, length)
             place = lambda p, x=x, y=y, z=z, o=origin, k=k: (dot(sub(p, o), x), dot(sub(p, o), y), dot(sub(p, o), z) / k)
             c0 = handc
-        verts = []
+        verts, rest = [], []
         for t in tris:
             g = [c[0] for c in t]
             # (mirroring the model flipped the face direction, so the normal is flipped back)
             n = mul(norm(cross(sub(g[1], g[0]), sub(g[2], g[0]))), -1.0)
             shade = 0.80 + 0.20 * max(0.0, dot(n, light))
-            for c in t:
-                verts.append(place(c[0]) + tuple(min(1.0, v * shade) for v in colour(c)))
-        out[name], centres[name] = verts, c0
-    return out, centres
+            if is_fur(avg(t)):
+                for c in t:
+                    grey = min(1.0, 0.9 * shade * lum(colour(c)) / max(lum(base), 0.05))
+                    col = tuple(min(1.0, v * shade) for v in colour(c))
+                    verts.append((place(c[0]) + col, place(c[0]) + (grey, grey, grey)))
+            else:
+                for c in t:
+                    rest.append(place(c[0]) + tuple(min(1.0, v * shade) for v in colour(c)))
+        nfur[name] = len(verts)
+        # original fur colours first, then everything else, then the grey copy of the fur
+        out[name], centres[name] = [v[0] for v in verts] + rest + [v[1] for v in verts], c0
+    return out, centres, nfur
 
 def preview(parts, path):
     from PIL import Image, ImageDraw
@@ -369,10 +426,10 @@ def main():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     folder = os.path.join(root, "models")
     opt = options(folder) if os.path.isdir(folder) else {}
-    have = [n for n in ("player", "monster2") if os.path.exists(os.path.join(folder, n + ".glb"))]
+    have = [n for n in ("player", "monster1", "monster2") if os.path.exists(os.path.join(folder, n + ".glb"))]
     if "player" not in have:
-        if have or any(f.lower().endswith(".glb") for f in os.listdir(folder)):
-            die("name your files exactly models/player.glb and models/monster2.glb")
+        if have or (os.path.isdir(folder) and any(f.lower().endswith(".glb") for f in os.listdir(folder))):
+            die("name your files exactly models/player.glb, models/monster1.glb and models/monster2.glb")
         print("no models yet - the game keeps the normal gorilla")
     built = {}
     for n in have:
@@ -381,22 +438,36 @@ def main():
         built[n] = finish(parts, arms) + (arms,)
     out = ["/* made by tools/model2h.py - do not edit */", "#define MDL_ON %d" % bool(built)]
     if built:
-        chars = [built["player"], built.get("monster2", built["player"])]
-        verts, first, count = [], [], []
-        for parts, _, _ in chars:
-            first.append([]); count.append([])
+        chars = [built["player"], built.get("monster1", built["player"]), built.get("monster2", built["player"])]
+        verts, first, count, furn = [], [], [], []
+        for parts, _, nfur, _ in chars:
+            first.append([]); count.append([]); furn.append([])
             for p in PARTS:
-                first[-1].append(len(verts)); count[-1].append(len(parts[p])); verts += parts[p]
-            print(", ".join("%s %d" % (p.lower(), len(parts[p]) // 3) for p in PARTS))
+                n = len(parts[p]) - nfur[p]             # without the grey copy
+                first[-1].append(len(verts)); count[-1].append(n); furn[-1].append(nfur[p]); verts += parts[p]
+            print(", ".join("%s %d" % (p.lower(), count[-1][i] // 3) for i, p in enumerate(PARTS)))
         row = lambda v: "{" + ",".join("%.4ff" % x for x in v) + "}"
         grid = lambda g: "{" + ",".join("{" + ",".join(map(str, r)) + "}" for r in g) + "}"
         out.append("#define MDL_VERTS %d" % len(verts))
-        out.append("static const int k_mdlFirst[2][9] = %s;" % grid(first))
-        out.append("static const int k_mdlCount[2][9] = %s;" % grid(count))
-        out.append("static const float k_mdlC[2][9][3] = {%s};" % ",".join("{" + ",".join(row(c[p]) for p in PARTS) + "}" for _, c, _ in chars))
-        out.append("static const float k_mdlSh[2][2][3] = {%s};" % ",".join("{%s,%s}" % (row(a[0][0]), row(a[1][0])) for _, _, a in chars))
-        heads = [max(abs(v[1]) for v in parts["HEAD"]) for parts, _, _ in chars]
-        out.append("static const float k_mdlHeadH[2] = %s;" % row(heads))
+        out.append("#define MDL_HAS1 %d" % ("monster1" in built))
+        out.append("#define MDL_HAS2 %d" % ("monster2" in built))
+        out.append("static const int k_mdlFirst[3][9] = %s;" % grid(first))
+        out.append("static const int k_mdlCount[3][9] = %s;" % grid(count))
+        out.append("static const int k_mdlFur[3][9] = %s;" % grid(furn))
+        out.append("static const float k_mdlC[3][9][3] = {%s};" % ",".join("{" + ",".join(row(c[p]) for p in PARTS) + "}" for _, c, _, _ in chars))
+        out.append("static const float k_mdlSh[3][2][3] = {%s};" % ",".join("{%s,%s}" % (row(a[0][0]), row(a[1][0])) for _, _, _, a in chars))
+        # upper arm and forearm length of each model, so the game does not stretch them
+        out.append("static const float k_mdlArm[3][2][2] = {%s};" % ",".join(
+            "{%s,%s}" % tuple(row((math.dist(a[i][0], a[i][1]), math.dist(a[i][1], a[i][2]))) for i in (0, 1)) for _, _, _, a in chars))
+        heads = [max(abs(v[1]) for v in parts["HEAD"]) for parts, _, _, _ in chars]
+        out.append("static const float k_mdlHeadH[3] = %s;" % row(heads))
+        # how high and how far forward the chest reaches (used to keep your own body out of the camera)
+        out.append("static const float k_mdlTop[3] = %s;" % row([c["CHEST"][1] + max(v[1] for v in p["CHEST"]) for p, c, _, _ in chars]))
+        out.append("static const float k_mdlFront[3] = %s;" % row([c["CHEST"][2] + max(v[2] for v in p["CHEST"]) for p, c, _, _ in chars]))
+        names = ["player"] + [n if n in built else "player" for n in ("monster1", "monster2")]
+        faces = [face_spots(c[0]["HEAD"], opt.get(n, {})) for n, c in zip(names, chars)]
+        out.append("static const float k_mdlFace[3][3][3] = {%s};" % ",".join("{" + ",".join(row(p) for p in f[0]) + "}" for f in faces))
+        out.append("static const float k_mdlFaceSize[3][2] = {%s};" % ",".join(row(f[1]) for f in faces))
         out.append("static const Vertex k_mdlVerts[] = {")
         out += ["{%.4ff,%.4ff,%.4ff,0.0f,0.0f,%.3ff,%.3ff,%.3ff,1.0f}," % v for v in verts]
         out.append("};")
