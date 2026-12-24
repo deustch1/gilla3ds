@@ -40,17 +40,44 @@ const UPDATE_URL = "https://github.com/deustch1/gilla3ds/releases/download/relea
 
 // The newest game version.  Every time you publish a new .cia: upload it to the GitHub release FIRST, then add 1 here
 // (and GAME_VERSION in main.c must already be that number in the build you published).
-const LATEST_VERSION = 7;
+const LATEST_VERSION = 8;
 
 const MAX_ROOMS = 8;              // how many separate 6-player rooms exist (8 rooms = 48 players)
+
+function registry(env) { return env.REGISTRY.get(env.REGISTRY.idFromName("main")); }
+
+// the owner's page: the browser asks for a password, which must match the ADMIN_KEY secret set in Cloudflare
+async function adminPage(request, env) {
+  if (!env.ADMIN_KEY) return new Response("Set a secret called ADMIN_KEY in Cloudflare first.\n", { status: 503 });
+  let pass = "";
+  try {
+    const got = atob((request.headers.get("Authorization") || "").replace(/^Basic /, ""));
+    pass = got.slice(got.indexOf(":") + 1);
+  } catch (e) {}
+  if (pass !== env.ADMIN_KEY) {
+    return new Response("Password needed.\n", { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Gilla 3DS admin"' } });
+  }
+  const rows = await (await registry(env).fetch("https://reg/list")).json();
+  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+  const when = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+  const html = '<!doctype html><meta name="viewport" content="width=device-width"><title>Gilla 3DS players</title>' +
+    "<h1>Players (" + rows.length + ")</h1><table border=1 cellpadding=6><tr><th>Game ID<th>Username<th>First seen (UTC)<th>Last seen (UTC)</tr>" +
+    rows.map((r) => "<tr><td>G-" + (1000 + r.id) + "<td>" + esc(r.name || "(none)") + "<td>" + when(r.first) + "<td>" + when(r.last) + "</tr>").join("") +
+    "</table>";
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+}
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/admin") return adminPage(request, env);
     if (url.pathname === "/ws") {
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response("This is the Gilla 3DS game server. Start the game on your 3DS and pick ONLINE.\n", { status: 426 });
       }
+      // a private code = its own room, only for people who type the same code (never filled with strangers)
+      const code = (url.searchParams.get("code") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+      if (code) return env.ROOM.get(env.ROOM.idFromName("private-" + code)).fetch(request);
       // put the player in the first room that still has space (room 1 fills first, then room 2, ...)
       let chosen = 0;
       for (let i = 0; i < MAX_ROOMS; i++) {
@@ -90,8 +117,71 @@ export default {
 
 function popcount(x) { let n = 0; while (x) { n += x & 1; x >>= 1; } return n; }
 
+// every console that has ever been online, and the username it owns (kept forever in the free SQLite storage)
+export class Registry {
+  constructor(state) {
+    this.sql = state.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS players (id INTEGER PRIMARY KEY AUTOINCREMENT, dev TEXT UNIQUE NOT NULL, " +
+                  "name TEXT NOT NULL DEFAULT '', namekey TEXT UNIQUE, first INTEGER, last INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS friends (a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY (a, b))");
+  }
+
+  // friendships: a row (a, b) means "a added b".  Both rows = friends.
+  id(dev) { const r = this.sql.exec("SELECT id FROM players WHERE dev = ?", dev || "").toArray()[0]; return r ? r.id : 0; }
+
+  friend(dev, other, add) {
+    const a = this.id(dev), b = this.id(other);
+    if (!a || !b || a === b) return;
+    if (add) this.sql.exec("INSERT OR IGNORE INTO friends (a, b) VALUES (?, ?)", a, b);
+    else this.sql.exec("DELETE FROM friends WHERE (a = ? AND b = ?) OR (a = ? AND b = ?)", a, b, b, a);
+  }
+
+  // for everybody in a room: how each one stands with each other one (0 none, 1 asked, 2 was asked, 3 friends, 4 unknown)
+  rel(devs) {
+    const ids = devs.map((d) => this.id(d));
+    const has = (a, b) => this.sql.exec("SELECT 1 AS x FROM friends WHERE a = ? AND b = ?", a, b).toArray().length > 0;
+    return ids.map((a) => ids.map((b, j) => {
+      if (devs[j] === null) return 0;
+      if (!b) return 4;
+      if (!a || a === b) return 0;
+      return (has(a, b) ? 1 : 0) + (has(b, a) ? 2 : 0);
+    }));
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/friend") {
+      const { dev, other, add, devs } = await request.json();
+      if (other) this.friend(dev, other, add);
+      return Response.json(this.rel(devs));
+    }
+    if (path === "/list") {
+      return Response.json(this.sql.exec("SELECT id, name, first, last FROM players ORDER BY last DESC LIMIT 1000").toArray());
+    }
+    const { dev, name } = await request.json();
+    return Response.json(this.login(dev, name, Date.now()));
+  }
+
+  login(dev, name, now) {
+    const find = () => this.sql.exec("SELECT id, name FROM players WHERE dev = ?", dev).toArray()[0];
+    if (!find()) this.sql.exec("INSERT INTO players (dev, first, last) VALUES (?, ?, ?)", dev, now, now);
+    const me = find();
+    this.sql.exec("UPDATE players SET last = ? WHERE id = ?", now, me.id);
+    if (!name) return { status: 0, name: me.name };
+    // spaces and punctuation don't count, so "REVVZ 2" or "REVVZ.2" can't copy "REVVZ2"
+    const key = name.replace(/[^A-Z0-9]/g, "");
+    if (!key) return { status: 2, name: me.name };
+    const owner = this.sql.exec("SELECT id FROM players WHERE namekey = ?", key).toArray()[0];
+    if (owner && owner.id !== me.id) return { status: 1, name: me.name };
+    this.sql.exec("UPDATE players SET name = ?, namekey = ? WHERE id = ?", name, key, me.id);   // the old name is freed
+    return { status: 0, name };
+  }
+}
+
 export class Room {
   constructor(state, env) {
+    this.env = env;
+    this.ticks = 0;
     this.slots = new Array(MAX_PLAYERS).fill(null);   // { id, ws, pose, seen }
     this.timer = null;
     this.resetRound();
@@ -148,6 +238,7 @@ export class Room {
   drop(p) {
     if (this.slots[p.id] !== p) return;
     this.slots[p.id] = null;
+    for (const s of this.slots) if (s && s.rel) s.rel[p.id] = 0;        // the next player in this seat starts fresh
     this.present &= ~(1 << p.id);
     this.alive &= ~(1 << p.id);
     this.play &= ~(1 << p.id);
@@ -166,6 +257,18 @@ export class Room {
     if (b.length < 1 || b.length > 300) return;      // (voice packets are ~245 bytes, everything else is small)
     p.seen = Date.now();
     switch (b[0]) {
+      case 0x4E:                                           // 'N' console(8) name: claim a username
+        if (b.length >= 9 && b.length <= 21) this.login(p, b);
+        break;
+      case 0x41: {                                         // 'A' player add(1/0): friend request / accept / remove
+        const now = Date.now();
+        const o = b.length === 3 && b[1] < MAX_PLAYERS ? this.slots[b[1]] : null;
+        if (o && o !== p && p.dev && o.dev && now - (p.lastFriend || 0) >= 500) {
+          p.lastFriend = now;
+          this.friends(p.dev, o.dev, b[2] === 1);
+        }
+        break;
+      }
       case 0x50:                                           // 'P' pose
         if (b.length === 1 + POSE_LEN) p.pose = b.slice(1);
         break;
@@ -206,7 +309,7 @@ export class Room {
         break;
       }
       case 0x56: {                                         // 'V' voice: hand it to everybody else right away
-        if (b.length < 6) break;
+        if (b.length < 6 || b[4] === 0xff) break;          // (names only come from the server, so nobody can fake one)
         const now = Date.now();
         if (now - (p.lastVoice || 0) < 25) break;          // at most ~40 packets a second per player
         p.lastVoice = now;
@@ -217,6 +320,54 @@ export class Room {
         for (const s of this.slots) if (s && s !== p) { try { s.ws.send(out); } catch (e) {} }
         break;
       }
+    }
+  }
+
+  async login(p, b) {
+    const now = Date.now();
+    if (now - (p.lastLogin || 0) < 1000) return;
+    p.lastLogin = now;
+    const dev = Array.from(b.subarray(1, 9), (x) => x.toString(16).padStart(2, "0")).join("");
+    if (/^0+$/.test(dev)) return;
+    const name = String.fromCharCode(...b.subarray(9)).toUpperCase().replace(/[^ -~]/g, "").trim();
+    let res = { status: 3, name: "" };
+    try {
+      res = await (await registry(this.env).fetch("https://reg/login", { method: "POST", body: JSON.stringify({ dev, name }) })).json();
+    } catch (e) {}
+    if (this.slots[p.id] !== p) return;                  // left while we were asking
+    if (res.status !== 3) { p.name = res.name; p.dev = dev; }
+    const out = new Uint8Array(2 + res.name.length);
+    out[0] = 0x6e;                                       // 'n' status name
+    out[1] = res.status;
+    for (let i = 0; i < res.name.length; i++) out[2 + i] = res.name.charCodeAt(i);
+    try { p.ws.send(out); } catch (e) {}
+    this.sendNames();
+    await this.friends();
+  }
+
+  // ask the account list how everybody here stands with each other (after doing one friend change, if given)
+  async friends(dev, other, add) {
+    const seats = this.slots.slice();
+    const devs = seats.map((s) => (s ? s.dev || "" : null));
+    let rel;
+    try {
+      rel = await (await registry(this.env).fetch("https://reg/friend", { method: "POST", body: JSON.stringify({ dev, other, add, devs }) })).json();
+    } catch (e) { return; }
+    seats.forEach((s, i) => { if (s && this.slots[i] === s) s.rel = rel[i].map((v, j) => (this.slots[j] === seats[j] ? v : 0)); });
+    this.sendFriends();
+  }
+
+  sendFriends() {                                        // 'a' one byte per seat
+    for (const s of this.slots) if (s && s.rel) { try { s.ws.send(new Uint8Array([0x61, ...s.rel])); } catch (e) {} }
+  }
+
+  sendNames() {                                          // same shape the game already reads: 'V' id 0 0 0 0xFF name
+    for (const s of this.slots) {
+      if (!s || !s.name) continue;
+      const out = new Uint8Array(6 + s.name.length);
+      out.set([0x56, s.id, 0, 0, 0, 0xff]);
+      for (let i = 0; i < s.name.length; i++) out[6 + i] = s.name.charCodeAt(i);
+      for (const o of this.slots) if (o && o !== s) { try { o.ws.send(out); } catch (e) {} }
     }
   }
 
@@ -313,6 +464,7 @@ export class Room {
     }
     if (this.present === 0) return;
     this.stepRound(now);
+    if (++this.ticks % 30 === 0) { this.sendNames(); this.sendFriends(); }   // every 2 s, so players who just joined see names and friends
 
     let count = 0;
     for (const s of this.slots) if (s && s.pose) count++;
