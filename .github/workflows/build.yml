@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # turns models/*.glb into source/models_gen.h
+  # turns models/*.glb into source/models_gen.h, and applies the fixes to source/main.c
   models:
     runs-on: ubuntu-latest
     steps:
@@ -15,9 +15,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pillow
-      # runs every tools/patch_*.py
-      - run: for f in tools/patch_*.py; do python "$f" || exit 1; done
       - run: python tools/model2h.py
+      - run: python tools/patch_quit.py
       - uses: actions/upload-artifact@v4
         with:
           name: models-header
@@ -41,7 +40,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Get the converted models and the patched main.c
+      - name: Get the converted models and the fixed main.c
         uses: actions/download-artifact@v4
         with:
           name: models-header
