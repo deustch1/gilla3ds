@@ -159,7 +159,7 @@ extern const u32 vshader_shbin_size;
 
 /* The version of THIS build.  Every time you publish a new .cia, add 1 here AND add 1 to LATEST_VERSION in server/worker.js.
  * Players whose game is older than the server's number see "NEW UPDATE AVAILABLE". */
-#define GAME_VERSION 8
+#define GAME_VERSION 9
 
 #define UPDATE_TMP_PATH   "sdmc:/gt3ds_update.cia"      /* the in-game updater downloads the .cia here, installs it, then deletes it */
 
