@@ -1,5 +1,5 @@
 name = "gilla3ds-server"
-main = "worker.js"
+main = "admin.js"
 compatibility_date = "2025-01-01"
 workers_dev = true
 
