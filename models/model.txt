@@ -1,1 +1,3 @@
-monster1 armcut=0.35
+player mouthy=-0.62
+monster1 armcut=0.35 mouthy=-0.62
+monster2 mouthy=-0.25
