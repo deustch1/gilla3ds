@@ -14,8 +14,7 @@ def patch(find, before="", after="", replace=None):
     if n != 1:
         sys.exit("PATCH ERROR: could not find: " + find)
 
-SPAWN = r'''static int g_sbxMap = 0, g_schoolMask = 0;   /* sandbox map: 0 = backrooms, 2 = school */
-static V3 sandbox_spawn(int id)
+SPAWN = r'''static V3 sandbox_spawn(int id)
 {
 	float i = (float)(((id % 6) + 6) % 6);
 	if (g_sbxMap == 2) return v3(-1.0f + 0.4f * i, 0.9f, 5.0f);
@@ -68,7 +67,9 @@ CASE = '''case 'Q':                                          /* who is in the sc
 	'''
 
 patch("static V3 sandbox_spawn(int id) { return v3(-3.0f + 1.2f * (float)(((id % 6) + 6) % 6), 0.9f, 8.0f); }", replace=SPAWN)
-patch("static int g_zone = 0;", after=SAME)
+patch("static int g_zone = 0;",
+      replace="static int g_sbxMap = 0, g_schoolMask = 0;   /* sandbox map: 0 = backrooms, 2 = school */\nstatic int g_zone = 0;",
+      after=SAME)
 patch("const int z = g_zone;", replace="const int z = g_zone == 3 ? g_sbxMap : g_zone;")
 patch("draw_range(&vp, t, g_texStart[g_zone][t], g_texCount[g_zone][t], k_white);",
       replace="draw_range(&vp, t, g_texStart[g_zone == 3 ? g_sbxMap : g_zone][t], g_texCount[g_zone == 3 ? g_sbxMap : g_zone][t], k_white);")
