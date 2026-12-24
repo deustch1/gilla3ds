@@ -15,7 +15,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pillow
-      - run: python tools/patch_face.py
+      # runs every tools/patch_*.py
+      - run: for f in tools/patch_*.py; do python "$f" || exit 1; done
       - run: python tools/model2h.py
       - uses: actions/upload-artifact@v4
         with:
