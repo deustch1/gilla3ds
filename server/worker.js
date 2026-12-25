@@ -40,7 +40,7 @@ const UPDATE_URL = "https://github.com/deustch1/gilla3ds/releases/download/relea
 
 // The newest game version.  Every time you publish a new .cia: upload it to the GitHub release FIRST, then add 1 here
 // (and GAME_VERSION in main.c must already be that number in the build you published).
-const LATEST_VERSION = 9;
+const LATEST_VERSION = 8;
 
 const MAX_ROOMS = 8;              // how many separate 6-player rooms exist (8 rooms = 48 players)
 
